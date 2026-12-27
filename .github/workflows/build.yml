@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [ master, '*-ci' ]
+    branches: [ main, master, '*-ci' ]
   workflow_dispatch:
 
 jobs:
