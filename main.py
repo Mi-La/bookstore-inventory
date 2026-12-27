@@ -1,0 +1,1717 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import csv
+import json
+import re
+import sqlite3
+import sys
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtGui import QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPushButton, QSpinBox, QStyledItemDelegate, QTableView, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+APP_DIR = Path.home() / ".local/share/inventura"
+DEFAULT_DB_FILE = APP_DIR / "inventura.sqlite3"
+BACKUP_DIR = APP_DIR / "backups"
+DB_BACKUP_DIR = BACKUP_DIR / "db"
+RECENT_FILES_FILE = APP_DIR / "recent_files.json"
+MAX_RECENT_FILES = 10
+MAX_DB_BACKUPS = 20
+
+
+
+def load_recent_files() -> list[str]:
+    if not RECENT_FILES_FILE.is_file():
+        return []
+    try:
+        data = json.loads(RECENT_FILES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    result: list[str] = []
+    for item in data:
+        if isinstance(item, str) and item.strip():
+            resolved = str(Path(item).expanduser().resolve())
+            if resolved not in result:
+                result.append(resolved)
+    return result[:MAX_RECENT_FILES]
+
+
+def save_recent_file(path: Path | str) -> list[str]:
+    resolved = str(Path(path).expanduser().resolve())
+    items = [resolved] + [p for p in load_recent_files() if p != resolved]
+    items = items[:MAX_RECENT_FILES]
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    RECENT_FILES_FILE.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return items
+
+
+def remove_recent_file(path: Path | str) -> list[str]:
+    resolved = str(Path(path).expanduser().resolve())
+    items = [p for p in load_recent_files() if p != resolved]
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    RECENT_FILES_FILE.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return items
+
+def stamp():
+    return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def slugify_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned or f"inventura_{stamp()}"
+
+
+def ean_text(value):
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    # EAN se vždy drží jako text; číselné vědecké zápisy se záměrně nepřevádějí.
+    return s
+
+
+def qty_value(value):
+    if value is None or str(value).strip() == "":
+        return 0.0
+    return float(str(value).strip().replace("\u00a0", "").replace(" ", "").replace(",", "."))
+
+
+def fmt_qty(value):
+    value = float(value)
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def price_value(value):
+    if value is None or str(value).strip() == "":
+        return None
+    s = str(value).strip().replace(" ", "").replace(" ", "").replace("Kč", "").replace("CZK", "").replace(",", ".").strip()
+    if not s:
+        return None
+    return float(s)
+
+
+def fmt_price(value):
+    if value is None:
+        return ""
+    v = float(value)
+    return f"{v:.2f}".rstrip("0").rstrip(".") if not v.is_integer() else str(int(v))
+
+
+def load_frame(path, sheet=""):
+    ext = Path(path).suffix.lower()
+    if ext == ".csv":
+        error = None
+        for enc in ("utf-8-sig", "cp1250", "latin1"):
+            try:
+                return pd.read_csv(path, sep=None, engine="python", dtype=str,
+                                   keep_default_na=False, encoding=enc)
+            except Exception as exc:
+                error = exc
+        raise error
+    if ext in (".xlsx", ".xlsm"):
+        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
+                             keep_default_na=False, engine="openpyxl")
+    if ext == ".ods":
+        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
+                             keep_default_na=False, engine="odf")
+    raise ValueError("Podporované formáty: CSV, XLSX, XLSM a ODS.")
+
+
+def get_sheets(path):
+    if Path(path).suffix.lower() in (".xlsx", ".xlsm", ".ods"):
+        return list(pd.ExcelFile(path).sheet_names)
+    return [""]
+
+
+class Store:
+    def __init__(self, db_path: Path | str = DEFAULT_DB_FILE):
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        DB_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.db_path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self._redo_stack: list[tuple[int, str, int]] = []
+        self._init_schema()
+
+    def _init_schema(self):
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS meta(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS suppliers(
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            path TEXT NOT NULL, sheet TEXT NOT NULL DEFAULT '',
+            ean_col TEXT NOT NULL, qty_col TEXT NOT NULL,
+            title_col TEXT NOT NULL DEFAULT '',
+            price_col TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS stock(
+            supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+            ean TEXT NOT NULL, expected REAL NOT NULL DEFAULT 0,
+            counted INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            price REAL,
+            PRIMARY KEY(supplier_id, ean));
+        CREATE TABLE IF NOT EXISTS scans(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+            ean TEXT NOT NULL,
+            delta INTEGER NOT NULL DEFAULT 1,
+            scanned_at TEXT NOT NULL);
+        """)
+        cols = [r["name"] for r in self.db.execute("PRAGMA table_info(scans)").fetchall()]
+        if "delta" not in cols:
+            self.db.execute("ALTER TABLE scans ADD COLUMN delta INTEGER NOT NULL DEFAULT 1")
+        sup_cols = [r["name"] for r in self.db.execute("PRAGMA table_info(suppliers)").fetchall()]
+        if "title_col" not in sup_cols:
+            self.db.execute("ALTER TABLE suppliers ADD COLUMN title_col TEXT NOT NULL DEFAULT ''")
+        if "price_col" not in sup_cols:
+            self.db.execute("ALTER TABLE suppliers ADD COLUMN price_col TEXT NOT NULL DEFAULT ''")
+        stk_cols = [r["name"] for r in self.db.execute("PRAGMA table_info(stock)").fetchall()]
+        if "title" not in stk_cols:
+            self.db.execute("ALTER TABLE stock ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+        if "price" not in stk_cols:
+            self.db.execute("ALTER TABLE stock ADD COLUMN price REAL")
+        default_title = self.db_path.stem
+        self.db.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('title', ?)",
+            (default_title,),
+        )
+        self.db.commit()
+
+    def title(self) -> str:
+        row = self.db.execute("SELECT value FROM meta WHERE key='title'").fetchone()
+        return row["value"] if row else self.db_path.stem
+
+    def set_title(self, title: str) -> str:
+        cleaned = title.strip() or self.db_path.stem
+        self.db.execute(
+            "INSERT INTO meta(key, value) VALUES('title', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (cleaned,),
+        )
+        self.db.commit()
+        return cleaned
+
+    def switch_db(self, db_path: Path | str, title: str | None = None):
+        self.db.close()
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.db_path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self._redo_stack.clear()
+        self._init_schema()
+        if title is not None:
+            self.set_title(title)
+
+    def save_as_copy(self, target_path: Path | str, title: str | None = None):
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.db.commit()
+        dst = sqlite3.connect(target)
+        try:
+            self.db.backup(dst)
+            dst.row_factory = sqlite3.Row
+            if title is not None:
+                dst.execute(
+                    "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                dst.execute(
+                    "INSERT INTO meta(key, value) VALUES('title', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (title.strip() or target.stem,),
+                )
+                dst.commit()
+        finally:
+            dst.close()
+        self.switch_db(target)
+
+    def clear_redo(self):
+        self._redo_stack.clear()
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def reset_inventory(self, delete_suppliers: bool = False):
+        self._redo_stack.clear()
+        self.db.execute("DELETE FROM scans")
+        if delete_suppliers:
+            self.db.execute("DELETE FROM stock")
+            self.db.execute("DELETE FROM suppliers")
+        else:
+            self.db.execute("UPDATE stock SET counted = 0")
+            self.db.execute("DELETE FROM stock WHERE expected = 0 AND counted = 0")
+        self.db.commit()
+
+    def suppliers(self):
+        return self.db.execute("SELECT * FROM suppliers ORDER BY name COLLATE NOCASE").fetchall()
+
+    def add_or_update_supplier(self, sid, name, path, sheet, ean_col, qty_col, frame, title_col="", price_col=""):
+        name = name.strip()
+        if not name:
+            raise ValueError("Název dodavatele nesmí být prázdný.")
+        if ean_col == qty_col:
+            raise ValueError("Sloupce EAN a množství musí být různé.")
+        if ean_col not in frame.columns or qty_col not in frame.columns:
+            raise ValueError("Vybrané sloupce v souboru neexistují.")
+        title_col = (title_col or "").strip()
+        price_col = (price_col or "").strip()
+        totals = defaultdict(float)
+        titles: dict[str, str] = {}
+        prices: dict[str, float] = {}
+        for _, row in frame.iterrows():
+            ean = ean_text(row.get(ean_col, ""))
+            if not ean:
+                continue
+            try:
+                totals[ean] += qty_value(row.get(qty_col, 0))
+            except (ValueError, TypeError):
+                continue
+            if title_col and title_col in frame.columns and not titles.get(ean):
+                t_val = str(row.get(title_col, "") or "").strip()
+                if t_val:
+                    titles[ean] = t_val
+            if price_col and price_col in frame.columns and ean not in prices:
+                try:
+                    p_val = price_value(row.get(price_col, ""))
+                    if p_val is not None:
+                        prices[ean] = p_val
+                except (ValueError, TypeError):
+                    pass
+        if not totals:
+            raise ValueError("Ve vybraných sloupcích nebyly nalezeny žádné použitelné položky.")
+
+        cur = self.db.cursor()
+        if sid is None:
+            cur.execute(
+                "INSERT INTO suppliers(name,path,sheet,ean_col,qty_col,title_col,price_col) VALUES(?,?,?,?,?,?,?)",
+                (name, path, sheet, ean_col, qty_col, title_col, price_col),
+            )
+            sid = cur.lastrowid
+        else:
+            cur.execute(
+                "UPDATE suppliers SET name=?,path=?,sheet=?,ean_col=?,qty_col=?,title_col=?,price_col=? WHERE id=?",
+                (name, path, sheet, ean_col, qty_col, title_col, price_col, sid),
+            )
+        old_rows = {
+            r["ean"]: (int(r["counted"]), str(r["title"] or ""), r["price"])
+            for r in cur.execute("SELECT ean,counted,title,price FROM stock WHERE supplier_id=?", (sid,))
+        }
+        cur.execute("DELETE FROM stock WHERE supplier_id=?", (sid,))
+        for ean, expected in totals.items():
+            old_counted, old_title, old_price = old_rows.get(ean, (0, "", None))
+            new_title = titles.get(ean) or old_title
+            new_price = prices[ean] if ean in prices else old_price
+            cur.execute(
+                "INSERT INTO stock(supplier_id,ean,expected,counted,title,price) VALUES(?,?,?,?,?,?)",
+                (sid, ean, expected, old_counted, new_title, new_price),
+            )
+        for ean, (old_counted, old_title, old_price) in old_rows.items():
+            if ean not in totals and old_counted:
+                cur.execute(
+                    "INSERT INTO stock(supplier_id,ean,expected,counted,title,price) VALUES(?,?,0,?,?,?)",
+                    (sid, ean, old_counted, old_title, old_price),
+                )
+        self.db.commit()
+
+    def delete_supplier(self, sid):
+        self.db.execute("DELETE FROM suppliers WHERE id=?", (sid,))
+        self.db.commit()
+
+    def choices(self, ean):
+        return self.db.execute("""
+        SELECT s.id supplier_id,s.name,COALESCE(t.expected,0) expected,
+               COALESCE(t.counted,0) counted,
+               COALESCE(t.expected,0)-COALESCE(t.counted,0) remaining,
+               CASE WHEN t.ean IS NULL THEN 0 ELSE 1 END found
+        FROM suppliers s LEFT JOIN stock t ON t.supplier_id=s.id AND t.ean=?
+        ORDER BY found DESC, remaining DESC, s.name COLLATE NOCASE
+        """, (ean,)).fetchall()
+
+    def increment(self, sid, ean, qty: int = 1):
+        qty = int(qty)
+        if qty <= 0:
+            raise ValueError("Počet kusů musí být alespoň 1.")
+        now = datetime.now().isoformat(timespec="seconds")
+        cur = self.db.cursor()
+        cur.execute("""INSERT INTO stock(supplier_id,ean,expected,counted)
+            VALUES(?,?,0,?)
+            ON CONFLICT(supplier_id,ean) DO UPDATE SET counted=counted+excluded.counted""", (sid, ean, qty))
+        cur.execute(
+            "INSERT INTO scans(supplier_id,ean,delta,scanned_at) VALUES(?,?,?,?)",
+            (sid, ean, qty, now),
+        )
+        scan_id = cur.lastrowid
+        self._redo_stack.clear()
+        self.db.commit()
+        return scan_id, now
+
+    def set_counted(self, sid: int, ean: str, new_counted: int):
+        new_counted = int(new_counted)
+        if new_counted < 0:
+            raise ValueError("Počet nesmí být záporný.")
+        cur = self.db.cursor()
+        row = cur.execute(
+            "SELECT counted FROM stock WHERE supplier_id=? AND ean=?", (sid, ean)
+        ).fetchone()
+        old_counted = int(row["counted"]) if row else 0
+        delta = new_counted - old_counted
+        if delta == 0:
+            return 0
+        if row is None:
+            cur.execute(
+                "INSERT INTO stock(supplier_id,ean,expected,counted) VALUES(?,?,0,?)",
+                (sid, ean, new_counted),
+            )
+        else:
+            cur.execute(
+                "UPDATE stock SET counted=? WHERE supplier_id=? AND ean=?",
+                (new_counted, sid, ean),
+            )
+        now = datetime.now().isoformat(timespec="seconds")
+        cur.execute(
+            "INSERT INTO scans(supplier_id,ean,delta,scanned_at) VALUES(?,?,?,?)",
+            (sid, ean, delta, now),
+        )
+        self._redo_stack.clear()
+        self.db.commit()
+        return delta
+
+    def undo(self):
+        row = self.db.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        delta = int(row["delta"]) if "delta" in row.keys() and row["delta"] is not None else 1
+        cur = self.db.cursor()
+        exists = cur.execute(
+            "SELECT counted FROM stock WHERE supplier_id=? AND ean=?",
+            (row["supplier_id"], row["ean"]),
+        ).fetchone()
+        if exists is None:
+            cur.execute(
+                "INSERT INTO stock(supplier_id,ean,expected,counted) VALUES(?,?,0,?)",
+                (row["supplier_id"], row["ean"], max(0, -delta)),
+            )
+        else:
+            cur.execute(
+                "UPDATE stock SET counted=MAX(0, counted-?) WHERE supplier_id=? AND ean=?",
+                (delta, row["supplier_id"], row["ean"]),
+            )
+        cur.execute("DELETE FROM scans WHERE id=?", (row["id"],))
+        self._redo_stack.append((int(row["supplier_id"]), str(row["ean"]), delta))
+        self.db.commit()
+        return row
+
+    def redo(self):
+        if not self._redo_stack:
+            return None
+        sid, ean, delta = self._redo_stack.pop()
+        now = datetime.now().isoformat(timespec="seconds")
+        cur = self.db.cursor()
+        exists = cur.execute(
+            "SELECT counted FROM stock WHERE supplier_id=? AND ean=?",
+            (sid, ean),
+        ).fetchone()
+        if exists is None:
+            cur.execute(
+                "INSERT INTO stock(supplier_id,ean,expected,counted) VALUES(?,?,0,?)",
+                (sid, ean, max(0, delta)),
+            )
+        else:
+            cur.execute(
+                "UPDATE stock SET counted=MAX(0, counted+?) WHERE supplier_id=? AND ean=?",
+                (delta, sid, ean),
+            )
+        cur.execute(
+            "INSERT INTO scans(supplier_id,ean,delta,scanned_at) VALUES(?,?,?,?)",
+            (sid, ean, delta, now),
+        )
+        self.db.commit()
+        return {"supplier_id": sid, "ean": ean, "delta": delta}
+
+    def set_item_meta(self, sid: int, ean: str, title: str | None = None, price: float | None = ..., update_all_suppliers_for_ean: bool = True):
+        cur = self.db.cursor()
+        if title is not None:
+            cleaned_title = title.strip()
+            if update_all_suppliers_for_ean:
+                cur.execute("UPDATE stock SET title=? WHERE ean=?", (cleaned_title, ean))
+            else:
+                cur.execute("UPDATE stock SET title=? WHERE supplier_id=? AND ean=?", (cleaned_title, sid, ean))
+        if price is not ...:
+            if update_all_suppliers_for_ean:
+                cur.execute("UPDATE stock SET price=? WHERE ean=?", (price, ean))
+            else:
+                cur.execute("UPDATE stock SET price=? WHERE supplier_id=? AND ean=?", (price, sid, ean))
+        self.db.commit()
+
+    def summary(self):
+        return self.db.execute("""
+        SELECT t.ean, t.title, t.price, t.counted quantity, s.name supplier
+        FROM stock t JOIN suppliers s ON s.id=t.supplier_id
+        WHERE t.counted>0 ORDER BY t.ean,s.name
+        """).fetchall()
+
+    def supplier_rows(self, sid):
+        return self.db.execute("""
+        SELECT ean,title,price,expected,counted,counted-expected difference
+        FROM stock WHERE supplier_id=? ORDER BY ean
+        """, (sid,)).fetchall()
+
+    def grouped_stock(self):
+        return self.db.execute("""
+        SELECT t.ean, t.supplier_id, s.name supplier, t.expected, t.counted, t.title, t.price
+        FROM stock t JOIN suppliers s ON s.id=t.supplier_id
+        WHERE t.counted > 0
+        ORDER BY t.ean COLLATE NOCASE, s.name COLLATE NOCASE
+        """).fetchall()
+
+    def stock_row(self, sid, ean):
+        return self.db.execute("""
+        SELECT t.ean, t.supplier_id, s.name supplier, t.expected, t.counted, t.title, t.price
+        FROM stock t JOIN suppliers s ON s.id=t.supplier_id
+        WHERE t.supplier_id=? AND t.ean=?
+        """, (sid, ean)).fetchone()
+
+    def scan_stats(self):
+        row = self.db.execute("""
+        SELECT COALESCE(SUM(CASE WHEN counted > 0 THEN counted ELSE 0 END), 0) total_pieces,
+               COUNT(CASE WHEN counted > 0 THEN 1 END) grouped_rows,
+               COUNT(DISTINCT CASE WHEN counted > 0 THEN ean END) unique_eans,
+               (SELECT COUNT(*) FROM scans) undo_count
+        FROM stock
+        """).fetchone()
+        return row["total_pieces"], row["grouped_rows"], row["unique_eans"], row["undo_count"]
+
+    def backup_db(self, keep: int = MAX_DB_BACKUPS) -> Path:
+        DB_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        prefix = slugify_filename(self.title())
+        path = DB_BACKUP_DIR / f"{prefix}_{stamp()}.sqlite3"
+        self.db.commit()
+        dst = sqlite3.connect(path)
+        try:
+            self.db.backup(dst)
+        finally:
+            dst.close()
+        # Rotace: ponechat jen posledních `keep` DB záloh pro tuto inventuru
+        existing = sorted(
+            DB_BACKUP_DIR.glob(f"{prefix}_*.sqlite3"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_file in existing[keep:]:
+            try:
+                old_file.unlink()
+            except OSError:
+                pass
+        return path
+
+    def backup_csv(self):
+        prefix = slugify_filename(self.title())
+        path = BACKUP_DIR / f"{prefix}_{stamp()}.csv"
+        rows = self.db.execute("""
+        SELECT s.name supplier,t.ean,t.title,t.price,t.expected evidence,t.counted napocitano,
+               t.counted-t.expected rozdil
+        FROM stock t JOIN suppliers s ON s.id=t.supplier_id
+        ORDER BY s.name,t.ean
+        """).fetchall()
+        with path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow(["Dodavatel", "EAN", "Nazev", "Cena", "Evidovano", "Napocitano", "Rozdil"])
+            for r in rows:
+                writer.writerow([r["supplier"], r["ean"], r["title"] or "", fmt_price(r["price"]),
+                                 fmt_qty(r["evidence"]), r["napocitano"], fmt_qty(r["rozdil"])])
+        return path
+
+    def close(self):
+        self.db.close()
+
+
+class GroupedStockModel(QAbstractTableModel):
+    HEADERS = ("EAN", "Název", "Cena", "Dodavatel", "Počet", "Evidováno")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.editable = False
+        # Každá položka je (supplier_id, ean, title, price, supplier, counted, expected)
+        self._rows: list[tuple[int, str, str, float | None, str, int, float]] = []
+
+    def set_editable(self, enabled: bool):
+        self.editable = bool(enabled)
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 6
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+            return None
+        _, ean, title, price, supplier, counted, expected = self._rows[index.row()]
+        col = index.column()
+        if col == 0:
+            return ean
+        if col == 1:
+            return title
+        if col == 2:
+            return fmt_price(price)
+        if col == 3:
+            return supplier
+        if col == 4:
+            return counted if role == Qt.ItemDataRole.EditRole else str(counted)
+        if col == 5:
+            return fmt_qty(expected)
+        return None
+
+    def flags(self, index):
+        base = super().flags(index)
+        if not index.isValid():
+            return base
+        if self.editable and index.column() in (1, 2, 4):
+            return base | Qt.ItemFlag.ItemIsEditable
+        return base
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if not index.isValid() or role != Qt.ItemDataRole.EditRole or not self.editable:
+            return False
+        col = index.column()
+        if col not in (1, 2, 4):
+            return False
+        parent_win = self.parent()
+        if parent_win is None or not hasattr(parent_win, "apply_table_edit"):
+            return False
+        sid, ean, _, _, _, _, _ = self._rows[index.row()]
+        return parent_win.apply_table_edit(sid, ean, col, value)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+    def reload(self, db_rows):
+        self.beginResetModel()
+        self._rows = [
+            (
+                int(r["supplier_id"]),
+                str(r["ean"]),
+                str(r["title"] or ""),
+                None if r["price"] is None else float(r["price"]),
+                str(r["supplier"]),
+                int(r["counted"]),
+                float(r["expected"]),
+            )
+            for r in db_rows
+        ]
+        self.endResetModel()
+
+    def find_row(self, supplier_id: int, ean: str) -> int:
+        for i, row in enumerate(self._rows):
+            if row[0] == supplier_id and row[1] == ean:
+                return i
+        return -1
+
+    def upsert_or_remove(self, supplier_id: int, ean: str, db_row):
+        idx = self.find_row(supplier_id, ean)
+        if db_row is None or int(db_row["counted"]) <= 0:
+            if idx >= 0:
+                self.beginRemoveRows(QModelIndex(), idx, idx)
+                self._rows.pop(idx)
+                self.endRemoveRows()
+            return -1
+
+        entry = (
+            int(db_row["supplier_id"]),
+            str(db_row["ean"]),
+            str(db_row["title"] or ""),
+            None if db_row["price"] is None else float(db_row["price"]),
+            str(db_row["supplier"]),
+            int(db_row["counted"]),
+            float(db_row["expected"]),
+        )
+        if idx >= 0:
+            self._rows[idx] = entry
+            left = self.index(idx, 0)
+            right = self.index(idx, self.columnCount() - 1)
+            self.dataChanged.emit(left, right, [Qt.ItemDataRole.DisplayRole])
+            return idx
+
+        # Vložíme na správné místo podle (ean.lower(), supplier.lower())
+        key = (entry[1].lower(), entry[4].lower())
+        pos = 0
+        while pos < len(self._rows):
+            existing_key = (self._rows[pos][1].lower(), self._rows[pos][4].lower())
+            if existing_key > key:
+                break
+            pos += 1
+        self.beginInsertRows(QModelIndex(), pos, pos)
+        self._rows.insert(pos, entry)
+        self.endInsertRows()
+        return pos
+
+
+
+class CountSpinBoxDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        editor = QSpinBox(parent)
+        editor.setRange(0, 99999)
+        editor.setFrame(False)
+        return editor
+
+    def setEditorData(self, editor, index):
+        val = index.model().data(index, Qt.ItemDataRole.EditRole)
+        try:
+            editor.setValue(int(val))
+        except (TypeError, ValueError):
+            editor.setValue(0)
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        editor.interpretText()
+        model.setData(index, editor.value(), Qt.ItemDataRole.EditRole)
+
+    def updateEditorGeometry(self, editor, option, index):
+        editor.setGeometry(option.rect)
+
+class SupplierChoiceDialog(QDialog):
+    def __init__(self, ean: str, matches, parent=None):
+        super().__init__(parent)
+        self.matches = list(matches)
+        self.selected_supplier_id = None
+        self.setWindowTitle(f"Vyber dodavatele pro EAN {ean}")
+        self.resize(520, 260)
+
+        label = QLabel(f"EAN <b>{ean}</b> byl nalezen u více dodavatelů. Vyber, ke kterému ho přičíst:")
+        label.setWordWrap(True)
+
+        self.table = QTableWidget(len(self.matches), 4)
+        self.table.setHorizontalHeaderLabels(["Dodavatel", "Napočítáno", "Evidováno", "Zbývá"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+
+        for i, row in enumerate(self.matches):
+            self.table.setItem(i, 0, QTableWidgetItem(str(row["name"])))
+            self.table.setItem(i, 1, QTableWidgetItem(str(row["counted"])))
+            self.table.setItem(i, 2, QTableWidgetItem(fmt_qty(row["expected"])))
+            self.table.setItem(i, 3, QTableWidgetItem(fmt_qty(row["remaining"])))
+
+        if self.matches:
+            self.table.selectRow(0)
+        self.table.doubleClicked.connect(self.accept)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(label)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(buttons)
+        self.table.setFocus()
+
+    def accept(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.matches):
+            self.selected_supplier_id = self.matches[row]["supplier_id"]
+        super().accept()
+
+
+class SupplierEditor(QDialog):
+    def __init__(self, store, supplier=None, parent=None):
+        super().__init__(parent)
+        self.store, self.supplier, self.frame = store, supplier, None
+        self.setWindowTitle("Dodavatel")
+        self.resize(620, 250)
+        self.name = QLineEdit(supplier["name"] if supplier else "")
+        self.path = QLineEdit(supplier["path"] if supplier else "")
+        self.sheet = QComboBox()
+        self.ean = QComboBox()
+        self.qty = QComboBox()
+        self.title_col = QComboBox()
+        self.price_col = QComboBox()
+        browse = QPushButton("Vybrat…")
+        browse.clicked.connect(self.browse)
+        pathrow = QHBoxLayout()
+        pathrow.addWidget(self.path)
+        pathrow.addWidget(browse)
+        form = QFormLayout()
+        form.addRow("Název:", self.name)
+        form.addRow("Soubor:", pathrow)
+        form.addRow("List:", self.sheet)
+        form.addRow("Sloupec EAN:", self.ean)
+        form.addRow("Sloupec evidovaného počtu:", self.qty)
+        form.addRow("Sloupec název (volitelné):", self.title_col)
+        form.addRow("Sloupec cena (volitelné):", self.price_col)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+        self.path.editingFinished.connect(self.refresh_file)
+        if supplier:
+            self.refresh_file(
+                supplier["sheet"], supplier["ean_col"], supplier["qty_col"],
+                supplier["title_col"] if "title_col" in supplier.keys() else "",
+                supplier["price_col"] if "price_col" in supplier.keys() else "",
+            )
+
+    def browse(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Vybrat vstupní soubor", "",
+            "Skladové soubory (*.csv *.xlsx *.xlsm *.ods);;Všechny soubory (*)")
+        if path:
+            self.path.setText(path)
+            self.refresh_file()
+
+    def refresh_file(self, preferred_sheet=None, preferred_ean=None, preferred_qty=None, preferred_title=None, preferred_price=None):
+        path = self.path.text().strip()
+        if not path or not Path(path).is_file():
+            return
+        try:
+            sheets = get_sheets(path)
+            self.sheet.clear()
+            self.sheet.addItems(sheets)
+            if preferred_sheet in sheets:
+                self.sheet.setCurrentText(preferred_sheet)
+            frame = load_frame(path, self.sheet.currentText())
+            cols = [str(c) for c in frame.columns]
+            self.ean.clear()
+            self.qty.clear()
+            self.title_col.clear()
+            self.price_col.clear()
+            self.ean.addItems(cols)
+            self.qty.addItems(cols)
+            self.title_col.addItem("")
+            self.title_col.addItems(cols)
+            self.price_col.addItem("")
+            self.price_col.addItems(cols)
+            if preferred_ean in cols:
+                self.ean.setCurrentText(preferred_ean)
+            else:
+                guess = next((c for c in cols if any(k in c.lower() for k in ("ean", "barcode", "čárov", "kód"))), None)
+                if guess:
+                    self.ean.setCurrentText(guess)
+            if preferred_qty in cols:
+                self.qty.setCurrentText(preferred_qty)
+            else:
+                guess = next((c for c in cols if any(k in c.lower() for k in ("počet", "množ", "qty", "stock", "kus"))), None)
+                if guess:
+                    self.qty.setCurrentText(guess)
+            if preferred_title in cols:
+                self.title_col.setCurrentText(preferred_title)
+            else:
+                guess = next((c for c in cols if any(k in c.lower() for k in ("název", "nazev", "title", "kniha", "book", "popis"))), None)
+                if guess:
+                    self.title_col.setCurrentText(guess)
+            if preferred_price in cols:
+                self.price_col.setCurrentText(preferred_price)
+            else:
+                guess = next((c for c in cols if any(k in c.lower() for k in ("cena", "price", "moc", "kč", "czk"))), None)
+                if guess:
+                    self.price_col.setCurrentText(guess)
+        except Exception as exc:
+            QMessageBox.warning(self, "Načtení souboru", str(exc))
+
+    def save(self):
+        try:
+            path = self.path.text().strip()
+            self.frame = load_frame(path, self.sheet.currentText())
+            self.store.add_or_update_supplier(
+                self.supplier["id"] if self.supplier else None,
+                self.name.text(), path, self.sheet.currentText(),
+                self.ean.currentText(), self.qty.currentText(), self.frame,
+                title_col=self.title_col.currentText(),
+                price_col=self.price_col.currentText())
+        except Exception as exc:
+            QMessageBox.warning(self, "Dodavatel", str(exc))
+            return
+        self.accept()
+
+
+class SupplierManager(QDialog):
+    def __init__(self, store, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Dodavatelé")
+        self.resize(760, 360)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Dodavatel", "Soubor", "List"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        buttons = QHBoxLayout()
+        for label, fn in (("Přidat", self.add), ("Upravit", self.edit), ("Odebrat", self.remove)):
+            b = QPushButton(label)
+            b.clicked.connect(fn)
+            buttons.addWidget(b)
+        close = QPushButton("Zavřít")
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.table)
+        layout.addLayout(buttons)
+        self.refresh()
+
+    def refresh(self):
+        self.items = self.store.suppliers()
+        self.table.setRowCount(len(self.items))
+        for i, s in enumerate(self.items):
+            for j, value in enumerate((s["name"], s["path"], s["sheet"])):
+                self.table.setItem(i, j, QTableWidgetItem(str(value)))
+
+    def selected(self):
+        row = self.table.currentRow()
+        return self.items[row] if 0 <= row < len(self.items) else None
+
+    def add(self):
+        if SupplierEditor(self.store, parent=self).exec():
+            self.refresh()
+
+    def edit(self):
+        item = self.selected()
+        if item and SupplierEditor(self.store, item, self).exec():
+            self.refresh()
+
+    def remove(self):
+        item = self.selected()
+        if not item:
+            return
+        answer = QMessageBox.question(self, "Odebrat dodavatele",
+            f"Opravdu odebrat dodavatele „{item['name']}“ včetně jeho inventury?")
+        if answer == QMessageBox.Yes:
+            self.store.delete_supplier(item["id"])
+            self.refresh()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        initial_db, missing_db = self._pick_initial_db_path()
+        self.store = Store(initial_db)
+        if missing_db is not None:
+            remove_recent_file(missing_db)
+            QMessageBox.warning(
+                self,
+                "Databáze nenalezena",
+                f"Původní databáze inventury neexistuje:\n{missing_db}\n\n"
+                f"Byla otevřena nová prázdná databáze:\n{self.store.db_path}",
+            )
+        save_recent_file(self.store.db_path)
+        self.current_ean = ""
+        self.last_supplier_by_ean = {}
+        self.changes_since_backup = 0
+        self.resize(980, 700)
+
+        self.scan = QLineEdit()
+        self.scan.setPlaceholderText("Naskenuj EAN a čtečka odešle Enter…")
+        self.scan.setMinimumHeight(42)
+        self.scan.textChanged.connect(self.on_scan_text_changed)
+        self.scan.returnPressed.connect(self.on_scan)
+
+        self.supplier_combo = QComboBox()
+        self.supplier_combo.currentIndexChanged.connect(self.update_selected_info)
+        self.supplier_info = QLabel(" ")
+
+        self.qty_spin = QSpinBox()
+        self.qty_spin.setRange(1, 99999)
+        self.qty_spin.setValue(1)
+        self.qty_spin.setMinimumHeight(38)
+        self.qty_spin.setMinimumWidth(110)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.valueChanged.connect(self._sync_add_button_text)
+        self.qty_spin.lineEdit().returnPressed.connect(self.add_current)
+
+        self.add_button = QPushButton("Přidat 1 ks")
+        self.add_button.setMinimumHeight(38)
+        self.add_button.setAutoDefault(False)
+        self.add_button.setDefault(False)
+        self.add_button.clicked.connect(self.add_current)
+        self.add_button.setEnabled(False)
+
+        add_row = QHBoxLayout()
+        add_row.addWidget(self.qty_spin)
+        add_row.addWidget(self.add_button, 1)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("EAN:"))
+        top.addWidget(self.scan, 1)
+
+        selection = QFormLayout()
+        selection.addRow("Dodavatel:", self.supplier_combo)
+        selection.addRow("Evidence / napočítáno / zbývá:", self.supplier_info)
+        selection.addRow("Počet kusů:", add_row)
+
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText("Filtr (EAN, dodavatel, počet)…")
+        self.filter_input.setClearButtonEnabled(True)
+        self.stats_label = QLabel(" ")
+
+        history_bar = QHBoxLayout()
+        history_bar.addWidget(QLabel("Přehled napočítaných:"))
+        history_bar.addWidget(self.filter_input, 1)
+        history_bar.addWidget(self.stats_label)
+
+        self.stock_model = GroupedStockModel(self)
+        self.stock_proxy = QSortFilterProxyModel(self)
+        self.stock_proxy.setSourceModel(self.stock_model)
+        self.stock_proxy.setFilterKeyColumn(-1)
+        self.stock_proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.filter_input.textChanged.connect(self.on_filter_changed)
+
+        self.history = QTableView()
+        self.history.setModel(self.stock_proxy)
+        self.history.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.history.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.history.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.history.setItemDelegateForColumn(4, CountSpinBoxDelegate(self.history))
+        self.history.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.history.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.history.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.history.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.history.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.history.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.addLayout(top)
+        layout.addSpacing(10)
+        layout.addLayout(selection)
+        layout.addSpacing(18)
+        self.editable_checkbox = QCheckBox("editable")
+        self.editable_checkbox.setChecked(False)
+        self.editable_checkbox.toggled.connect(self.on_editable_toggled)
+
+        bottom_bar = QHBoxLayout()
+        bottom_bar.addWidget(self.editable_checkbox)
+        bottom_bar.addStretch(1)
+
+        layout.addLayout(history_bar)
+        layout.addWidget(self.history, 1)
+        layout.addLayout(bottom_bar)
+        self.setCentralWidget(central)
+
+        menu = self.menuBar().addMenu("Aplikace")
+        new_inv_action = menu.addAction("Nová inventura…")
+        new_inv_action.triggered.connect(self.new_inventory)
+        rename_inv_action = menu.addAction("Přejmenovat inventuru…")
+        rename_inv_action.triggered.connect(self.rename_inventory)
+        save_inv_action = menu.addAction("Uložit inventuru jako…")
+        save_inv_action.triggered.connect(self.save_inventory_as)
+        open_inv_action = menu.addAction("Otevřít jinou inventuru…")
+        open_inv_action.triggered.connect(self.open_inventory)
+        self.recent_menu = menu.addMenu("Recent files")
+        self._rebuild_recent_menu()
+        delete_all_action = menu.addAction("Smazat aktuální inventuru…")
+        delete_all_action.triggered.connect(self.delete_all_inventory)
+        menu.addSeparator()
+        suppliers_action = menu.addAction("Dodavatelé…")
+        suppliers_action.triggered.connect(self.manage_suppliers)
+        export_action = menu.addAction("Exportovat XLSX…")
+        export_action.triggered.connect(self.export_xlsx)
+        backup_action = menu.addAction("Vytvořit CSV zálohu")
+        backup_action.triggered.connect(self.make_backup)
+        menu.addSeparator()
+        self.undo_action = menu.addAction("Zpět (Undo)")
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.triggered.connect(self.undo)
+        self.redo_action = menu.addAction("Znovu (Redo)")
+        self.redo_action.setShortcut(QKeySequence("Ctrl+Y"))
+        self.redo_action.triggered.connect(self.redo)
+        menu.addSeparator()
+        quit_action = menu.addAction("Ukončit")
+        quit_action.triggered.connect(self.close)
+
+        self._update_window_title_and_status()
+        self.refresh_history()
+        self._focus_scan_input()
+
+    def _update_window_title_and_status(self, message: str | None = None):
+        title = self.store.title()
+        self.setWindowTitle(f"Inventura: {title}")
+        status = f"{title} ({self.store.db_path})"
+        if message:
+            self.statusBar().showMessage(f"{message} — {status}", 5000)
+        else:
+            self.statusBar().showMessage(status)
+
+    def _focus_qty_spin(self):
+        self.qty_spin.setFocus(Qt.FocusReason.TabFocusReason)
+        if self.qty_spin.lineEdit() is not None:
+            self.qty_spin.lineEdit().selectAll()
+
+    def _focus_scan_input(self):
+        self.scan.setFocus(Qt.FocusReason.TabFocusReason)
+
+    def _update_stats_and_undo(self):
+        total_pieces, grouped_rows, unique_eans, undo_count = self.store.scan_stats()
+        visible = self.stock_proxy.rowCount()
+        if self.filter_input.text().strip():
+            self.stats_label.setText(
+                f"Zobrazeno: {visible} / Řádků celkem: {grouped_rows} | Produktů (EAN): {unique_eans} | Kusů: {total_pieces}"
+            )
+        else:
+            self.stats_label.setText(
+                f"Řádků celkem: {grouped_rows} | Produktů (EAN): {unique_eans} | Kusů: {total_pieces}"
+            )
+        self.undo_action.setEnabled(undo_count > 0)
+        self.redo_action.setEnabled(self.store.can_redo())
+
+    def _scroll_to_item(self, supplier_id: int, ean: str):
+        src_row = self.stock_model.find_row(supplier_id, ean)
+        if src_row < 0:
+            return
+        src_index = self.stock_model.index(src_row, 0)
+        proxy_index = self.stock_proxy.mapFromSource(src_index)
+        if proxy_index.isValid():
+            self.history.selectRow(proxy_index.row())
+            self.history.scrollTo(proxy_index, QTableView.ScrollHint.PositionAtCenter)
+
+    def on_filter_changed(self, text):
+        self.stock_proxy.setFilterFixedString(text)
+        self._update_stats_and_undo()
+
+    def on_editable_toggled(self, checked: bool):
+        self.stock_model.set_editable(checked)
+        if checked:
+            self.history.setEditTriggers(
+                QTableView.EditTrigger.DoubleClicked | QTableView.EditTrigger.EditKeyPressed
+            )
+            self.statusBar().showMessage("Úprava tabulky zapnuta (Název, Cena, Počet; 0 řádek odebere).", 3500)
+        else:
+            self.history.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+            self.statusBar().showMessage("Úprava tabulky vypnuta.", 2500)
+
+    def apply_table_edit(self, supplier_id: int, ean: str, col: int, raw_value) -> bool:
+        try:
+            if col == 1:
+                new_title = str(raw_value or "").strip()
+                self.store.set_item_meta(supplier_id, ean, title=new_title, update_all_suppliers_for_ean=False)
+                db_row = self.store.stock_row(supplier_id, ean)
+                self.stock_model.upsert_or_remove(supplier_id, ean, db_row)
+                self.statusBar().showMessage(f"Upraven název u {ean}.", 3500)
+                return True
+            if col == 2:
+                text = str(raw_value or "").strip()
+                if text == "":
+                    new_price = None
+                else:
+                    new_price = price_value(text)
+                    if new_price is None or new_price < 0:
+                        raise ValueError("Cena musí být nezáporné číslo nebo prázdné.")
+                self.store.set_item_meta(supplier_id, ean, price=new_price, update_all_suppliers_for_ean=False)
+                db_row = self.store.stock_row(supplier_id, ean)
+                self.stock_model.upsert_or_remove(supplier_id, ean, db_row)
+                self.statusBar().showMessage(f"Upravena cena u {ean}.", 3500)
+                return True
+            if col == 4:
+                text = str(raw_value).strip().replace(" ", "").replace(" ", "")
+                if not re.fullmatch(r"\d+", text):
+                    raise ValueError("Počet musí být celé nezáporné číslo.")
+                new_counted = int(text)
+                delta = self.store.set_counted(supplier_id, ean, new_counted)
+                if delta == 0:
+                    return False
+                self.changes_since_backup += abs(delta)
+                db_row = self.store.stock_row(supplier_id, ean)
+                self.stock_model.upsert_or_remove(supplier_id, ean, db_row)
+                self._update_stats_and_undo()
+                if new_counted == 0:
+                    self.last_supplier_by_ean.pop(ean, None)
+                    active_scan_ean = ean_text(self.scan.text())
+                    if self.current_ean == ean or active_scan_ean == ean or active_scan_ean == "":
+                        self.current_ean = ""
+                        self.scan.clear()
+                        self.supplier_combo.blockSignals(True)
+                        self.supplier_combo.clear()
+                        self.supplier_combo.blockSignals(False)
+                        self.supplier_info.setText(" ")
+                        self.add_button.setEnabled(False)
+                        self.qty_spin.setEnabled(False)
+                        self.qty_spin.setValue(1)
+                        self._sync_add_button_text(1)
+                        self._focus_scan_input()
+                    self.statusBar().showMessage(f"Odstraněn řádek {ean} (počet 0 ks).", 3500)
+                else:
+                    if self.current_ean == ean:
+                        self._refresh_supplier_combo(ean, preferred_sid=supplier_id)
+                    self.statusBar().showMessage(f"Upraven počet u {ean} na {new_counted} ks.", 3500)
+                if self.changes_since_backup >= 20:
+                    self.make_backup(silent=True)
+                else:
+                    self.statusBar().showMessage(f"Upraven počet u {ean} na {new_counted} ks.", 3500)
+                return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Úprava tabulky", str(exc))
+            return False
+        return False
+    def rename_inventory(self):
+        new_title, ok = QInputDialog.getText(
+            self, "Přejmenovat inventuru", "Název inventury:",
+            text=self.store.title()
+        )
+        if not ok:
+            return
+        cleaned = new_title.strip()
+        if not cleaned:
+            QMessageBox.warning(self, "Název inventury", "Název inventury nesmí být prázdný.")
+            return
+        self.store.set_title(cleaned)
+        self._update_window_title_and_status("Inventura přejmenována")
+        self._focus_scan_input()
+
+    def _pick_initial_db_path(self) -> tuple[Path, Path | None]:
+        recent = load_recent_files()
+        if not recent:
+            return DEFAULT_DB_FILE, None
+        first = Path(recent[0])
+        if first.is_file():
+            return first, None
+        return DEFAULT_DB_FILE, first
+
+    def _rebuild_recent_menu(self):
+        self.recent_menu.clear()
+        all_recent = load_recent_files()
+        existing = [p for p in all_recent if Path(p).is_file()]
+        if len(existing) != len(all_recent):
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            RECENT_FILES_FILE.write_text(
+                json.dumps(existing, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        current = str(self.store.db_path.resolve()) if hasattr(self, "store") else ""
+        if not existing:
+            empty_action = self.recent_menu.addAction("(Prázdné)")
+            empty_action.setEnabled(False)
+            return
+        for raw in existing:
+            path = Path(raw)
+            label = path.name
+            if raw == current:
+                label = f"{label}  (aktuální)"
+            action = self.recent_menu.addAction(label)
+            action.setToolTip(str(path))
+            action.triggered.connect(lambda _checked=False, p=raw: self.open_recent_file(p))
+        self.recent_menu.addSeparator()
+        clear_action = self.recent_menu.addAction("Vymazat seznam")
+        clear_action.triggered.connect(self._clear_recent_files)
+
+    def _clear_recent_files(self):
+        if RECENT_FILES_FILE.exists():
+            RECENT_FILES_FILE.unlink()
+        save_recent_file(self.store.db_path)
+        self._rebuild_recent_menu()
+
+    def _activate_db_path(self, path: Path | str, status_message: str):
+        target = Path(path).expanduser().resolve()
+        self.store.switch_db(target)
+        save_recent_file(target)
+        self.current_ean = ""
+        self.last_supplier_by_ean.clear()
+        self.supplier_combo.clear()
+        self.supplier_info.setText(" ")
+        self.add_button.setEnabled(False)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self.changes_since_backup = 0
+        self.refresh_history()
+        self._rebuild_recent_menu()
+        self._update_window_title_and_status(status_message)
+        self._focus_scan_input()
+
+    def open_recent_file(self, raw_path: str):
+        target = Path(raw_path).expanduser().resolve()
+        if not target.is_file():
+            QMessageBox.warning(self, "Soubor nenalezen", f"Soubor neexistuje:\n{target}")
+            self._rebuild_recent_menu()
+            return
+        if target == self.store.db_path.resolve():
+            self._focus_scan_input()
+            return
+        self.make_backup(silent=True)
+        self._activate_db_path(target, "Inventura otevřena")
+
+    def save_inventory_as(self):
+        default_name = f"{slugify_filename(self.store.title())}.sqlite3"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Uložit inventuru jako", str(APP_DIR / default_name),
+            "SQLite inventura (*.sqlite3 *.db);;Všechny soubory (*)")
+        if not path:
+            return
+        if not path.lower().endswith((".sqlite3", ".db")):
+            path += ".sqlite3"
+        target = Path(path)
+        title, ok = QInputDialog.getText(
+            self, "Název inventury", "Název inventury:",
+            text=self.store.title() or target.stem
+        )
+        if not ok:
+            return
+        try:
+            self.store.save_as_copy(target, title=title.strip() or target.stem)
+        except Exception as exc:
+            QMessageBox.critical(self, "Chyba ukládání", str(exc))
+            return
+        save_recent_file(self.store.db_path)
+        self._rebuild_recent_menu()
+        self._update_window_title_and_status("Inventura uložena")
+        self._focus_scan_input()
+
+    def new_inventory(self):
+        title, ok = QInputDialog.getText(
+            self, "Nová inventura", "Název nové inventury:",
+            text=f"Inventura {datetime.now().strftime('%Y-%m-%d')}"
+        )
+        if not ok:
+            return
+        cleaned_title = title.strip() or f"Inventura {stamp()}"
+        answer = QMessageBox.question(
+            self, "Nová inventura",
+            f"Vytvořit novou inventuru „{cleaned_title}“?\n"
+            "Aktuální napočítané kusy a historie skenů se vynulují; "
+            "dodavatelé a jejich evidované seznamy zůstanou zachováni.\n\n"
+            "Před smazáním se automaticky vytvoří CSV záloha.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self.make_backup(silent=True)
+        self.store.reset_inventory(delete_suppliers=False)
+        self.store.set_title(cleaned_title)
+        self.current_ean = ""
+        self.last_supplier_by_ean.clear()
+        self.supplier_combo.clear()
+        self.supplier_info.setText(" ")
+        self.add_button.setEnabled(False)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self.changes_since_backup = 0
+        self.refresh_history()
+        self._update_window_title_and_status("Nová inventura připravena")
+        self._focus_scan_input()
+
+    def delete_all_inventory(self):
+        answer = QMessageBox.warning(
+            self, "Smazat aktuální inventuru",
+            "Opravdu smazat VŠE včetně dodavatelů, evidovaných seznamů a napočítaných kusů?\n\n"
+            "Před smazáním se automaticky vytvoří CSV záloha.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        confirm = QMessageBox.question(
+            self, "Potvrzení smazání",
+            "Tato akce nevratně vyprázdní aktuální databázi inventury. Pokračovat?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if confirm != QMessageBox.Yes:
+            return
+        self.make_backup(silent=True)
+        self.store.reset_inventory(delete_suppliers=True)
+        self.current_ean = ""
+        self.last_supplier_by_ean.clear()
+        self.supplier_combo.clear()
+        self.supplier_info.setText(" ")
+        self.add_button.setEnabled(False)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self.changes_since_backup = 0
+        self.refresh_history()
+        self._update_window_title_and_status("Aktuální inventura smazána")
+        self._focus_scan_input()
+
+    def open_inventory(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Otevřít soubor inventury", str(APP_DIR),
+            "SQLite inventura (*.sqlite3 *.db);;Všechny soubory (*)")
+        if not path:
+            return
+        self.make_backup(silent=True)
+        self._activate_db_path(path, "Inventura otevřena")
+
+    def manage_suppliers(self):
+        SupplierManager(self.store, self).exec()
+        self.refresh_history()
+        if self.current_ean:
+            self.show_ean(self.current_ean, ask_if_multiple=False)
+
+    def on_scan_text_changed(self, text: str):
+        ean = ean_text(text)
+        if not ean or ean != self.current_ean:
+            self.current_ean = ""
+            self.supplier_combo.blockSignals(True)
+            self.supplier_combo.clear()
+            self.supplier_combo.blockSignals(False)
+            self.supplier_info.setText(" ")
+            self.add_button.setEnabled(False)
+            self.qty_spin.setEnabled(False)
+            self.qty_spin.setValue(1)
+            self._sync_add_button_text(1)
+
+    def on_scan(self):
+        ean = ean_text(self.scan.text())
+        if not ean:
+            self._focus_scan_input()
+            return
+        if not self.store.suppliers():
+            QMessageBox.warning(self, "Chybí dodavatelé",
+                                "Nejprve přidej alespoň jednoho dodavatele v menu Aplikace → Dodavatelé.")
+            self._focus_scan_input()
+            return
+        if getattr(self, "last_deleted_ean", "") == ean:
+            self.scan.clear()
+            self.current_ean = ""
+            self.supplier_combo.clear()
+            self.supplier_info.setText(" ")
+            self.add_button.setEnabled(False)
+            self.qty_spin.setEnabled(False)
+            self.statusBar().showMessage(f"EAN {ean} byl smazán — horní pole vyčištěno.", 3500)
+            self._focus_scan_input()
+            return
+        self.show_ean(ean, ask_if_multiple=True)
+
+    def _refresh_supplier_combo(self, ean, preferred_sid=None, choices=None):
+        if choices is None:
+            choices = self.store.choices(ean)
+        self.supplier_combo.blockSignals(True)
+        self.supplier_combo.clear()
+        for row in choices:
+            label = (f"{row['name']}  —  {fmt_qty(row['counted'])}/{fmt_qty(row['expected'])}"
+                     f"  (zbývá {fmt_qty(row['remaining'])})")
+            self.supplier_combo.addItem(label, row["supplier_id"])
+        target_sid = preferred_sid if preferred_sid is not None else self.last_supplier_by_ean.get(ean)
+        if target_sid is not None:
+            idx = self.supplier_combo.findData(target_sid)
+            if idx >= 0:
+                self.supplier_combo.setCurrentIndex(idx)
+            else:
+                self.supplier_combo.setCurrentIndex(-1)
+        else:
+            # EAN nikde nenalezen (ani dříve nepřiřazen) -> ponechat prázdné pro ruční výběr
+            self.supplier_combo.setCurrentIndex(-1)
+        self.supplier_combo.blockSignals(False)
+        self.update_selected_info()
+        return choices
+
+    def show_ean(self, ean, ask_if_multiple: bool = True):
+        self.current_ean = ean
+        choices = self.store.choices(ean)
+        matches = [r for r in choices if r["found"]]
+
+        chosen_sid = None
+        if len(matches) == 1:
+            chosen_sid = matches[0]["supplier_id"]
+        elif len(matches) > 1 and ask_if_multiple:
+            dlg = SupplierChoiceDialog(ean, matches, self)
+            if dlg.exec() and dlg.selected_supplier_id is not None:
+                chosen_sid = dlg.selected_supplier_id
+            else:
+                self._refresh_supplier_combo(ean, preferred_sid=matches[0]["supplier_id"], choices=choices)
+                self._focus_scan_input()
+                return
+        elif len(matches) > 1:
+            chosen_sid = self.last_supplier_by_ean.get(ean, matches[0]["supplier_id"])
+
+        self._refresh_supplier_combo(ean, preferred_sid=chosen_sid, choices=choices)
+        if chosen_sid is not None:
+            self._scroll_to_item(chosen_sid, ean)
+        self._focus_qty_spin()
+
+    def selected_choice(self):
+        sid = self.supplier_combo.currentData()
+        if sid is None or not self.current_ean:
+            return None
+        for row in self.store.choices(self.current_ean):
+            if row["supplier_id"] == sid:
+                return row
+        return None
+
+    def _sync_add_button_text(self, value: int | None = None):
+        qty = self.qty_spin.value() if value is None else int(value)
+        self.add_button.setText("Přidat 1 ks" if qty == 1 else f"Přidat {qty} ks")
+
+    def update_selected_info(self):
+        row = self.selected_choice()
+        if row is None:
+            self.supplier_info.setText(" ")
+            self.add_button.setEnabled(False)
+            self.qty_spin.setEnabled(False)
+            return
+        self.supplier_info.setText(
+            f"{fmt_qty(row['expected'])} / {row['counted']} / {fmt_qty(row['remaining'])}")
+        self.add_button.setEnabled(True)
+        self.qty_spin.setEnabled(True)
+
+    def add_current(self):
+        ean = ean_text(self.scan.text()) or self.current_ean
+        if not ean:
+            self._focus_scan_input()
+            return
+        if ean != self.current_ean:
+            self.current_ean = ean
+            self._refresh_supplier_combo(ean)
+        row = self.selected_choice()
+        if row is None:
+            return
+        qty = self.qty_spin.value()
+        if row["counted"] + qty > row["expected"]:
+            answer = QMessageBox.question(
+                self, "Překročení evidence",
+                f"Dodavatel {row['name']} má evidováno {fmt_qty(row['expected'])} ks, "
+                f"napočítáno je {row['counted']} ks.\n\n"
+                f"Přidat {qty} ks i nad evidovaný počet?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self._focus_scan_input()
+                return
+        sid = row["supplier_id"]
+        self.store.increment(sid, ean, qty=qty)
+        self.last_supplier_by_ean[ean] = sid
+        self.changes_since_backup += qty
+        self._refresh_supplier_combo(ean, preferred_sid=sid)
+        db_row = self.store.stock_row(sid, ean)
+        self.stock_model.upsert_or_remove(sid, ean, db_row)
+        self._scroll_to_item(sid, ean)
+        self._update_stats_and_undo()
+        if self.changes_since_backup >= 20:
+            self.make_backup(silent=True)
+        self.scan.clear()
+        self.current_ean = ""
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self._focus_scan_input()
+
+    def undo(self):
+        row = self.store.undo()
+        if row is None:
+            self.statusBar().showMessage("Není co vrátit.", 2500)
+            self._update_stats_and_undo()
+            return
+        sid, ean = row["supplier_id"], row["ean"]
+        self.current_ean = ean
+        self.last_supplier_by_ean[ean] = sid
+        self.show_ean(ean, ask_if_multiple=False)
+        db_row = self.store.stock_row(sid, ean)
+        self.stock_model.upsert_or_remove(sid, ean, db_row)
+        self._scroll_to_item(sid, ean)
+        self._update_stats_and_undo()
+        delta = int(row["delta"]) if "delta" in row.keys() and row["delta"] is not None else 1
+        self.statusBar().showMessage(f"Vrácena poslední akce: {ean} ({delta:+d} ks)", 3500)
+        self._focus_scan_input()
+
+    def redo(self):
+        row = self.store.redo()
+        if row is None:
+            self.statusBar().showMessage("Není co opakovat.", 2500)
+            self._update_stats_and_undo()
+            return
+        sid, ean, delta = row["supplier_id"], row["ean"], int(row["delta"])
+        self.current_ean = ean
+        self.last_supplier_by_ean[ean] = sid
+        self.show_ean(ean, ask_if_multiple=False)
+        db_row = self.store.stock_row(sid, ean)
+        self.stock_model.upsert_or_remove(sid, ean, db_row)
+        self._scroll_to_item(sid, ean)
+        self._update_stats_and_undo()
+        self.statusBar().showMessage(f"Zopakována akce: {ean} ({delta:+d} ks)", 3500)
+        self._focus_scan_input()
+
+    def refresh_history(self):
+        self.stock_model.reload(self.store.grouped_stock())
+        self._update_stats_and_undo()
+
+    def make_backup(self, silent=False):
+        try:
+            db_path = self.store.backup_db()
+            csv_path = self.store.backup_csv()
+            self.changes_since_backup = 0
+            if not silent:
+                QMessageBox.information(
+                    self, "Záloha vytvořena",
+                    f"SQLite záloha:\n{db_path}\n\nCSV záloha:\n{csv_path}",
+                )
+        except Exception as exc:
+            QMessageBox.critical(self, "Chyba zálohy", str(exc))
+
+    def export_xlsx(self):
+        suppliers = self.store.suppliers()
+        if not suppliers:
+            QMessageBox.information(self, "Export", "Nejsou nastaveni žádní dodavatelé.")
+            return
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Režim exportu XLSX")
+        msg.setText("Jak chceš inventuru exportovat?")
+        single_btn = msg.addButton("Jeden soubor (více listů)", QMessageBox.ButtonRole.AcceptRole)
+        folder_btn = msg.addButton("Samostatné soubory do složky", QMessageBox.ButtonRole.ActionRole)
+        cancel_btn = msg.addButton(QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(single_btn)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked is cancel_btn or clicked is None:
+            return
+
+        prefix = slugify_filename(self.store.title())
+        ts = stamp()
+        summary = pd.DataFrame(
+            [(r["ean"], r["title"] or "", r["price"], r["quantity"], r["supplier"]) for r in self.store.summary()],
+            columns=["EAN", "Název", "Cena", "Počet", "Dodavatel"],
+        )
+
+        if clicked is single_btn:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Uložit inventuru", f"{prefix}_{ts}.xlsx", "Excel (*.xlsx)"
+            )
+            if not path:
+                return
+            if not path.lower().endswith(".xlsx"):
+                path += ".xlsx"
+            try:
+                used_sheets = {"souhrn"}
+                with pd.ExcelWriter(path, engine="openpyxl") as writer:
+                    self._write_xlsx_sheet(writer, "Souhrn", summary)
+                    for supplier in suppliers:
+                        rows = self.store.supplier_rows(supplier["id"])
+                        frame = pd.DataFrame(
+                            [
+                                (
+                                    r["ean"],
+                                    r["title"] or "",
+                                    r["price"],
+                                    float(r["expected"]),
+                                    int(r["counted"]),
+                                    float(r["difference"]),
+                                )
+                                for r in rows
+                            ],
+                            columns=["EAN", "Název", "Cena", "Evidováno", "Napočítáno", "Rozdíl"],
+                        )
+                        sheet_name = self.safe_sheet(supplier["name"], used_sheets)
+                        self._write_xlsx_sheet(writer, sheet_name, frame)
+                QMessageBox.information(self, "Export", f"Soubor byl vytvořen:\n{path}")
+            except Exception as exc:
+                QMessageBox.critical(self, "Chyba exportu", str(exc))
+            return
+
+        out_dir = QFileDialog.getExistingDirectory(self, "Vybrat složku pro export", str(APP_DIR))
+        if not out_dir:
+            return
+        target_dir = Path(out_dir)
+        try:
+            created_files = []
+            summary_path = target_dir / f"{prefix}_Souhrn_{ts}.xlsx"
+            with pd.ExcelWriter(summary_path, engine="openpyxl") as writer:
+                self._write_xlsx_sheet(writer, "Souhrn", summary)
+            created_files.append(summary_path)
+
+            used_names: dict[str, int] = {}
+            for supplier in suppliers:
+                rows = self.store.supplier_rows(supplier["id"])
+                frame = pd.DataFrame(
+                    [
+                        (
+                            r["ean"],
+                            r["title"] or "",
+                            r["price"],
+                            float(r["expected"]),
+                            int(r["counted"]),
+                            float(r["difference"]),
+                        )
+                        for r in rows
+                    ],
+                    columns=["EAN", "Název", "Cena", "Evidováno", "Napočítáno", "Rozdíl"],
+                )
+                base_name = self.safe_filename(supplier["name"])
+                key = base_name.lower()
+                count = used_names.get(key, 0) + 1
+                used_names[key] = count
+                file_name = base_name if count == 1 else f"{base_name}_{count}"
+                sup_path = target_dir / f"{file_name}_{ts}.xlsx"
+                with pd.ExcelWriter(sup_path, engine="openpyxl") as writer:
+                    self._write_xlsx_sheet(writer, self.safe_sheet(supplier["name"]), frame)
+                created_files.append(sup_path)
+
+            QMessageBox.information(
+                self,
+                "Export",
+                f"Vytvořeno {len(created_files)} souborů ve složce:\n{target_dir}",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Chyba exportu", str(exc))
+
+    @staticmethod
+    def safe_sheet(name, used_names=None):
+        cleaned = re.sub(r"[\[\]:*?/\\]", "_", str(name or "")).strip("'") or "Dodavatel"
+        base = cleaned[:31]
+        if used_names is None:
+            return base
+        candidate = base
+        counter = 2
+        while candidate.lower() in used_names:
+            suffix = f"_{counter}"
+            candidate = f"{base[:31 - len(suffix)]}{suffix}"
+            counter += 1
+        used_names.add(candidate.lower())
+        return candidate
+
+    @staticmethod
+    def safe_filename(name):
+        cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip(" .")
+        return cleaned or "Dodavatel"
+
+    def _write_xlsx_sheet(self, writer, sheet_name, frame):
+        frame.to_excel(writer, sheet_name=sheet_name, index=False)
+        ws = writer.book[sheet_name]
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        for column_cells in ws.columns:
+            width = min(max(max(len(str(c.value or "")) for c in column_cells) + 2, 12), 42)
+            ws.column_dimensions[column_cells[0].column_letter].width = width
+
+    def closeEvent(self, event):
+        try:
+            self.make_backup(silent=True)
+        finally:
+            self.store.close()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Inventura")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
