@@ -31,7 +31,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bookstore-inventory-linux64
-          path: dist/bookstore-inventory
+          path: dist/BookstoreInventory
 
   win:
     runs-on: windows-latest
@@ -64,4 +64,4 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: bookstore-inventory-win64
-        path: dist/bookstore-inventory.exe
+        path: dist/BookstoreInventory.exe
