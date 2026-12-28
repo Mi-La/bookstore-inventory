@@ -2,6 +2,7 @@
 
 import sqlite3
 
+
 import pandas as pd
 import pytest
 
@@ -179,8 +180,42 @@ def test_csv_backup_contains_counted_values(store):
     assert ";2;" in content
 
 
-def test_deleting_supplier_with_scan_should_not_leave_orphaned_history(store):
-    """Tento test je záměrně XFAIL, dokud nebude rozhodnuto o chování historie."""
+
+def test_load_xlsx_uses_selected_header_row_and_preserves_text_ean(tmp_path):
+    path = tmp_path / "supplier.xlsx"
+    source = pd.DataFrame([
+        ["Export dodavatele", None, None],
+        ["Vygenerováno", "dnes", None],
+        ["EAN", "Množství", "Název"],
+        ["0001234567890", "4", "Položka"],
+    ])
+    source.to_excel(path, index=False, header=False)
+
+    frame = main.load_frame(path, header_row=3)
+
+    assert list(frame.columns) == ["EAN", "Množství", "Název"]
+    assert frame.iloc[0]["EAN"] == "0001234567890"
+    assert frame.iloc[0]["Množství"] == "4"
+    assert frame.iloc[0]["Název"] == "Položka"
+
+
+def test_load_xlsx_preview_contains_rows_before_selected_header(tmp_path):
+    path = tmp_path / "supplier.xlsx"
+    pd.DataFrame([
+        ["Úvodní informace", None],
+        ["EAN", "Množství"],
+        ["00042", "7"],
+    ]).to_excel(path, index=False, header=False)
+
+    preview = main.load_preview(path, nrows=200)
+
+    assert preview.iloc[0, 0] == "Úvodní informace"
+    assert preview.iloc[1].tolist() == ["EAN", "Množství"]
+    frame = main.load_frame(path, header_row=2)
+    assert frame.iloc[0]["EAN"] == "00042"
+    assert frame.iloc[0]["Množství"] == "7"
+
+def test_deleting_supplier_with_scan_removes_scan_history(store):
     sid = add_supplier(store)
     store.increment(sid, "8591234567890", 1)
     store.delete_supplier(sid)
