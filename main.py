@@ -1157,9 +1157,14 @@ class MainWindow(QMainWindow):
         self.add_button.clicked.connect(self.add_current)
         self.add_button.setEnabled(False)
 
+        self.auto_insert_checkbox = QCheckBox("Auto insert (1 ks)")
+        self.auto_insert_checkbox.setChecked(False)
+        self.auto_insert_checkbox.toggled.connect(self.on_auto_insert_toggled)
+
         add_row = QHBoxLayout()
         add_row.addWidget(self.qty_spin)
         add_row.addWidget(self.add_button, 1)
+        add_row.addWidget(self.auto_insert_checkbox)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("EAN:"))
@@ -1638,18 +1643,70 @@ class MainWindow(QMainWindow):
         self.update_selected_info()
         return choices
 
+    def on_auto_insert_toggled(self, checked: bool):
+        if checked:
+            self.qty_spin.setValue(1)
+            self.qty_spin.setEnabled(False)
+            self._sync_add_button_text(1)
+        else:
+            self.qty_spin.setEnabled(self.selected_choice() is not None)
+        self._focus_scan_input()
+
+    def _insert_ean_for_supplier(self, ean: str, sid: int, qty: int, skip_over_warning: bool = False) -> bool:
+        row = None
+        for r in self.store.choices(ean):
+            if r["supplier_id"] == sid:
+                row = r
+                break
+        if row is None:
+            return False
+        if not skip_over_warning and row["counted"] + qty > row["expected"]:
+            answer = QMessageBox.question(
+                self, "Překročení evidence",
+                f"Dodavatel {row['name']} má evidováno {fmt_qty(row['expected'])} ks, "
+                f"napočítáno je {row['counted']} ks.\n\n"
+                f"Přidat {qty} ks i nad evidovaný počet?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self._focus_scan_input()
+                return False
+        self.store.increment(sid, ean, qty=qty)
+        self.last_supplier_by_ean[ean] = sid
+        self.changes_since_backup += qty
+        self._refresh_supplier_combo(ean, preferred_sid=sid)
+        db_row = self.store.stock_row(sid, ean)
+        self.stock_model.upsert_or_remove(sid, ean, db_row)
+        self._scroll_to_item(sid, ean)
+        self._update_stats_and_undo()
+        if self.changes_since_backup >= 20:
+            self.make_backup(silent=True)
+        self.scan.clear()
+        self.current_ean = ""
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self.statusBar().showMessage(f"Přidáno: {ean} (+{qty} ks) — {row['name']}", 3500)
+        self._focus_scan_input()
+        return True
+
     def show_ean(self, ean, ask_if_multiple: bool = True):
         self.current_ean = ean
         choices = self.store.choices(ean)
         matches = [r for r in choices if r["found"]]
+        auto_insert = self.auto_insert_checkbox.isChecked()
 
         chosen_sid = None
         if len(matches) == 1:
             chosen_sid = matches[0]["supplier_id"]
+            if auto_insert and ask_if_multiple:
+                self._insert_ean_for_supplier(ean, chosen_sid, 1, skip_over_warning=True)
+                return
         elif len(matches) > 1 and ask_if_multiple:
             dlg = SupplierChoiceDialog(ean, matches, self)
             if dlg.exec() and dlg.selected_supplier_id is not None:
                 chosen_sid = dlg.selected_supplier_id
+                if auto_insert:
+                    self._insert_ean_for_supplier(ean, chosen_sid, 1, skip_over_warning=True)
+                    return
             else:
                 self._refresh_supplier_combo(ean, preferred_sid=matches[0]["supplier_id"], choices=choices)
                 self._focus_scan_input()
@@ -1660,7 +1717,10 @@ class MainWindow(QMainWindow):
         self._refresh_supplier_combo(ean, preferred_sid=chosen_sid, choices=choices)
         if chosen_sid is not None:
             self._scroll_to_item(chosen_sid, ean)
-        self._focus_qty_spin()
+        if auto_insert:
+            self._focus_scan_input()
+        else:
+            self._focus_qty_spin()
 
     def selected_choice(self):
         sid = self.supplier_combo.currentData()
@@ -1685,7 +1745,7 @@ class MainWindow(QMainWindow):
         self.supplier_info.setText(
             f"{fmt_qty(row['expected'])} / {row['counted']} / {fmt_qty(row['remaining'])}")
         self.add_button.setEnabled(True)
-        self.qty_spin.setEnabled(True)
+        self.qty_spin.setEnabled(not self.auto_insert_checkbox.isChecked())
 
     def add_current(self):
         ean = ean_text(self.scan.text()) or self.current_ean
@@ -1698,33 +1758,13 @@ class MainWindow(QMainWindow):
         row = self.selected_choice()
         if row is None:
             return
-        qty = self.qty_spin.value()
-        if row["counted"] + qty > row["expected"]:
-            answer = QMessageBox.question(
-                self, "Překročení evidence",
-                f"Dodavatel {row['name']} má evidováno {fmt_qty(row['expected'])} ks, "
-                f"napočítáno je {row['counted']} ks.\n\n"
-                f"Přidat {qty} ks i nad evidovaný počet?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                self._focus_scan_input()
-                return
-        sid = row["supplier_id"]
-        self.store.increment(sid, ean, qty=qty)
-        self.last_supplier_by_ean[ean] = sid
-        self.changes_since_backup += qty
-        self._refresh_supplier_combo(ean, preferred_sid=sid)
-        db_row = self.store.stock_row(sid, ean)
-        self.stock_model.upsert_or_remove(sid, ean, db_row)
-        self._scroll_to_item(sid, ean)
-        self._update_stats_and_undo()
-        if self.changes_since_backup >= 20:
-            self.make_backup(silent=True)
-        self.scan.clear()
-        self.current_ean = ""
-        self.qty_spin.setValue(1)
-        self._sync_add_button_text(1)
-        self._focus_scan_input()
+        qty = 1 if self.auto_insert_checkbox.isChecked() else self.qty_spin.value()
+        self._insert_ean_for_supplier(
+            ean,
+            row["supplier_id"],
+            qty=qty,
+            skip_over_warning=self.auto_insert_checkbox.isChecked(),
+        )
 
     def undo(self):
         row = self.store.undo()
