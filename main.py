@@ -125,15 +125,30 @@ def ean_text(value):
     return s
 
 
-def qty_value(value):
-    if value is None or str(value).strip() == "":
-        return 0.0
-    return float(str(value).strip().replace("\u00a0", "").replace(" ", "").replace(",", "."))
+def qty_value(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"Neplatný počet: {value}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        raise ValueError(f"Počet nesmí být desetinné číslo: {value}")
+    s = str(value).strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    if not s:
+        return 0
+    if "." in s:
+        whole, frac = s.split(".", 1)
+        if not frac or set(frac) != {"0"}:
+            raise ValueError(f"Počet nesmí být desetinné číslo: {value}")
+        s = whole
+    return int(s)
 
 
-def fmt_qty(value):
-    value = float(value)
-    return str(int(value)) if value.is_integer() else f"{value:g}"
+def fmt_qty(value) -> str:
+    return str(qty_value(value))
 
 
 def price_value(value):
@@ -232,7 +247,7 @@ class Store:
             header_row INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS stock(
             supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
-            ean TEXT NOT NULL, expected REAL NOT NULL DEFAULT 0,
+            ean TEXT NOT NULL, expected INTEGER NOT NULL DEFAULT 0,
             counted INTEGER NOT NULL DEFAULT 0,
             title TEXT NOT NULL DEFAULT '',
             price REAL,
@@ -344,7 +359,7 @@ class Store:
             raise ValueError("Vybrané sloupce v souboru neexistují.")
         title_col = (title_col or "").strip()
         price_col = (price_col or "").strip()
-        totals = defaultdict(float)
+        totals = defaultdict(int)
         titles: dict[str, str] = {}
         prices: dict[str, float] = {}
         for _, row in frame.iterrows():
@@ -644,7 +659,7 @@ class GroupedStockModel(QAbstractTableModel):
         super().__init__(parent)
         self.editable = False
         # Každá položka je (supplier_id, ean, title, price, supplier, counted, expected)
-        self._rows: list[tuple[int, str, str, float | None, str, int, float]] = []
+        self._rows: list[tuple[int, str, str, float | None, str, int, int]] = []
 
     def set_editable(self, enabled: bool):
         self.editable = bool(enabled)
@@ -672,7 +687,7 @@ class GroupedStockModel(QAbstractTableModel):
             if col == 4:
                 return int(counted)
             if col == 5:
-                return float(expected)
+                return int(expected)
             return None
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return None
@@ -725,7 +740,7 @@ class GroupedStockModel(QAbstractTableModel):
                 None if r["price"] is None else float(r["price"]),
                 str(r["supplier"]),
                 int(r["counted"]),
-                float(r["expected"]),
+                qty_value(r["expected"]),
             )
             for r in db_rows
         ]
@@ -753,7 +768,7 @@ class GroupedStockModel(QAbstractTableModel):
             None if db_row["price"] is None else float(db_row["price"]),
             str(db_row["supplier"]),
             int(db_row["counted"]),
-            float(db_row["expected"]),
+            qty_value(db_row["expected"]),
         )
         if idx >= 0:
             self._rows[idx] = entry
@@ -1898,9 +1913,9 @@ class MainWindow(QMainWindow):
                     r["ean"],
                     r["title"] or "",
                     r["price"],
-                    float(r["expected"]),
+                    qty_value(r["expected"]),
                     int(r["counted"]),
-                    float(r["difference"]),
+                    qty_value(r["difference"]),
                 )
                 for r in rows
             ],

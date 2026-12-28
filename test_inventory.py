@@ -40,13 +40,24 @@ def counted(store, sid, ean):
 def test_import_aggregates_duplicate_eans_and_parses_values(store):
     sid = add_supplier(store, rows=[
         {"EAN": "8591234567890", "Množství": "2", "Název": "Položka", "Cena": "12,50"},
-        {"EAN": "8591234567890.0", "Množství": "3,5", "Název": "", "Cena": ""},
+        {"EAN": "8591234567890.0", "Množství": "3,0", "Název": "", "Cena": ""},
+        {"EAN": "8591234567890", "Množství": "1.0", "Název": "", "Cena": ""},
         {"EAN": "", "Množství": "99", "Název": "", "Cena": ""},
     ])
     row = store.stock_row(sid, "8591234567890")
-    assert row["expected"] == pytest.approx(5.5)
+    assert row["expected"] == 6
     assert row["title"] == "Položka"
     assert row["price"] == pytest.approx(12.5)
+
+
+def test_qty_value_rejects_fractional_and_accepts_whole_float_strings():
+    assert main.qty_value(None) == 0
+    assert main.qty_value("") == 0
+    assert main.qty_value("12.0") == 12
+    assert main.qty_value("12,000") == 12
+    for bad in ("3,5", "3.5", 3.5):
+        with pytest.raises(ValueError):
+            main.qty_value(bad)
 
 
 def test_import_rejects_invalid_columns_and_empty_data(store):
