@@ -338,7 +338,11 @@ class Store:
         self.db.commit()
 
     def delete_supplier(self, sid):
-        self.db.execute("DELETE FROM suppliers WHERE id=?", (sid,))
+        sid = int(sid)
+        cur = self.db.cursor()
+        cur.execute("DELETE FROM scans WHERE supplier_id=?", (sid,))
+        cur.execute("DELETE FROM suppliers WHERE id=?", (sid,))
+        self._redo_stack = [item for item in self._redo_stack if item[0] != sid]
         self.db.commit()
 
     def choices(self, ean):
@@ -908,7 +912,11 @@ class SupplierManager(QDialog):
         answer = QMessageBox.question(self, "Odebrat dodavatele",
             f"Opravdu odebrat dodavatele „{item['name']}“ včetně jeho inventury?")
         if answer == QMessageBox.Yes:
-            self.store.delete_supplier(item["id"])
+            try:
+                self.store.delete_supplier(item["id"])
+            except Exception as exc:
+                QMessageBox.warning(self, "Odebrat dodavatele", str(exc))
+                return
             self.refresh()
 
 

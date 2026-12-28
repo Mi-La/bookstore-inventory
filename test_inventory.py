@@ -179,7 +179,6 @@ def test_csv_backup_contains_counted_values(store):
     assert ";2;" in content
 
 
-@pytest.mark.xfail(strict=False, reason="Známé omezení: scans.supplier_id nemá ON DELETE CASCADE.")
 def test_deleting_supplier_with_scan_should_not_leave_orphaned_history(store):
     """Tento test je záměrně XFAIL, dokud nebude rozhodnuto o chování historie."""
     sid = add_supplier(store)

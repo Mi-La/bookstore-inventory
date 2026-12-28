@@ -17,5 +17,4 @@ Coverage:
 - Inventory reset
 - Product name and price updates
 - Database copy and CSV backup
-
-Removing a supplier with existing scan records is a known limitation and is expected to fail (`XFAIL`).
+- Removing a supplier with existing scan records
