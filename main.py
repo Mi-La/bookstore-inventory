@@ -1027,14 +1027,14 @@ class MainWindow(QMainWindow):
         layout.addLayout(bottom_bar)
         self.setCentralWidget(central)
 
-        menu = self.menuBar().addMenu("Aplikace")
+        menu = self.menuBar().addMenu("Soubor")
         new_inv_action = menu.addAction("Nová inventura…")
         new_inv_action.triggered.connect(self.new_inventory)
         rename_inv_action = menu.addAction("Přejmenovat inventuru…")
         rename_inv_action.triggered.connect(self.rename_inventory)
         save_inv_action = menu.addAction("Uložit inventuru jako…")
         save_inv_action.triggered.connect(self.save_inventory_as)
-        open_inv_action = menu.addAction("Otevřít jinou inventuru…")
+        open_inv_action = menu.addAction("Otevřít inventuru…")
         open_inv_action.triggered.connect(self.open_inventory)
         self.recent_menu = menu.addMenu("Recent files")
         self._rebuild_recent_menu()
@@ -1043,8 +1043,11 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         suppliers_action = menu.addAction("Dodavatelé…")
         suppliers_action.triggered.connect(self.manage_suppliers)
-        export_action = menu.addAction("Exportovat XLSX…")
-        export_action.triggered.connect(self.export_xlsx)
+        export_menu = menu.addMenu("Exportovat XLSX")
+        export_single_action = export_menu.addAction("Jeden soubor (více listů)…")
+        export_single_action.triggered.connect(self.export_xlsx_single)
+        export_folder_action = export_menu.addAction("Samostatné soubory do složky…")
+        export_folder_action.triggered.connect(self.export_xlsx_folder)
         backup_action = menu.addAction("Vytvořit CSV zálohu")
         backup_action.triggered.connect(self.make_backup)
         menu.addSeparator()
@@ -1295,25 +1298,36 @@ class MainWindow(QMainWindow):
         self._focus_scan_input()
 
     def new_inventory(self):
+        default_title = f"Inventura {datetime.now().strftime('%Y-%m-%d')}"
         title, ok = QInputDialog.getText(
             self, "Nová inventura", "Název nové inventury:",
-            text=f"Inventura {datetime.now().strftime('%Y-%m-%d')}"
+            text=default_title,
         )
         if not ok:
             return
         cleaned_title = title.strip() or f"Inventura {stamp()}"
-        answer = QMessageBox.question(
-            self, "Nová inventura",
-            f"Vytvořit novou inventuru „{cleaned_title}“?\n"
-            "Aktuální napočítané kusy a historie skenů se vynulují; "
-            "dodavatelé a jejich evidované seznamy zůstanou zachováni.\n\n"
-            "Před smazáním se automaticky vytvoří CSV záloha.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer != QMessageBox.Yes:
+        default_file = f"{slugify_filename(cleaned_title)}.sqlite3"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Vybrat umístění pro novou inventuru",
+            str(APP_DIR / default_file),
+            "SQLite inventura (*.sqlite3 *.db);;Všechny soubory (*)",
+        )
+        if not path:
             return
+        if not path.lower().endswith((".sqlite3", ".db")):
+            path += ".sqlite3"
+        target = Path(path).expanduser().resolve()
+
         self.make_backup(silent=True)
-        self.store.reset_inventory(delete_suppliers=False)
-        self.store.set_title(cleaned_title)
+        if target == self.store.db_path.resolve():
+            self.store.reset_inventory(delete_suppliers=False)
+            self.store.set_title(cleaned_title)
+        else:
+            if target.exists():
+                target.unlink()
+            self.store.switch_db(target, title=cleaned_title)
+        save_recent_file(self.store.db_path)
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
@@ -1324,6 +1338,7 @@ class MainWindow(QMainWindow):
         self._sync_add_button_text(1)
         self.changes_since_backup = 0
         self.refresh_history()
+        self._rebuild_recent_menu()
         self._update_window_title_and_status("Nová inventura připravena")
         self._focus_scan_input()
 
@@ -1391,7 +1406,7 @@ class MainWindow(QMainWindow):
             return
         if not self.store.suppliers():
             QMessageBox.warning(self, "Chybí dodavatelé",
-                                "Nejprve přidej alespoň jednoho dodavatele v menu Aplikace → Dodavatelé.")
+                                "Nejprve přidej alespoň jednoho dodavatele v menu Soubor → Dodavatelé.")
             self._focus_scan_input()
             return
         if getattr(self, "last_deleted_ean", "") == ean:
@@ -1569,72 +1584,69 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Chyba zálohy", str(exc))
 
-    def export_xlsx(self):
-        suppliers = self.store.suppliers()
-        if not suppliers:
-            QMessageBox.information(self, "Export", "Nejsou nastaveni žádní dodavatelé.")
-            return
-
-        msg = QMessageBox(self)
-        msg.setWindowTitle("Režim exportu XLSX")
-        msg.setText("Jak chceš inventuru exportovat?")
-        single_btn = msg.addButton("Jeden soubor (více listů)", QMessageBox.ButtonRole.AcceptRole)
-        folder_btn = msg.addButton("Samostatné soubory do složky", QMessageBox.ButtonRole.ActionRole)
-        cancel_btn = msg.addButton(QMessageBox.StandardButton.Cancel)
-        msg.setDefaultButton(single_btn)
-        msg.exec()
-
-        clicked = msg.clickedButton()
-        if clicked is cancel_btn or clicked is None:
-            return
-
-        prefix = slugify_filename(self.store.title())
-        ts = stamp()
-        summary = pd.DataFrame(
+    def _build_summary_frame(self):
+        return pd.DataFrame(
             [(r["ean"], r["title"] or "", r["price"], r["quantity"], r["supplier"]) for r in self.store.summary()],
             columns=["EAN", "Název", "Cena", "Počet", "Dodavatel"],
         )
 
-        if clicked is single_btn:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "Uložit inventuru", f"{prefix}_{ts}.xlsx", "Excel (*.xlsx)"
-            )
-            if not path:
-                return
-            if not path.lower().endswith(".xlsx"):
-                path += ".xlsx"
-            try:
-                used_sheets = {"souhrn"}
-                with pd.ExcelWriter(path, engine="openpyxl") as writer:
-                    self._write_xlsx_sheet(writer, "Souhrn", summary)
-                    for supplier in suppliers:
-                        rows = self.store.supplier_rows(supplier["id"])
-                        frame = pd.DataFrame(
-                            [
-                                (
-                                    r["ean"],
-                                    r["title"] or "",
-                                    r["price"],
-                                    float(r["expected"]),
-                                    int(r["counted"]),
-                                    float(r["difference"]),
-                                )
-                                for r in rows
-                            ],
-                            columns=["EAN", "Název", "Cena", "Evidováno", "Napočítáno", "Rozdíl"],
-                        )
-                        sheet_name = self.safe_sheet(supplier["name"], used_sheets)
-                        self._write_xlsx_sheet(writer, sheet_name, frame)
-                QMessageBox.information(self, "Export", f"Soubor byl vytvořen:\n{path}")
-            except Exception as exc:
-                QMessageBox.critical(self, "Chyba exportu", str(exc))
-            return
+    def _build_supplier_frame(self, supplier_id):
+        rows = self.store.supplier_rows(supplier_id)
+        return pd.DataFrame(
+            [
+                (
+                    r["ean"],
+                    r["title"] or "",
+                    r["price"],
+                    float(r["expected"]),
+                    int(r["counted"]),
+                    float(r["difference"]),
+                )
+                for r in rows
+            ],
+            columns=["EAN", "Název", "Cena", "Evidováno", "Napočítáno", "Rozdíl"],
+        )
 
+    def export_xlsx_single(self):
+        suppliers = self.store.suppliers()
+        if not suppliers:
+            QMessageBox.information(self, "Export", "Nejsou nastaveni žádní dodavatelé.")
+            return
+        prefix = slugify_filename(self.store.title())
+        ts = stamp()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Uložit inventuru", f"{prefix}_{ts}.xlsx", "Excel (*.xlsx)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            summary = self._build_summary_frame()
+            used_sheets = {"souhrn"}
+            with pd.ExcelWriter(path, engine="openpyxl") as writer:
+                self._write_xlsx_sheet(writer, "Souhrn", summary)
+                for supplier in suppliers:
+                    frame = self._build_supplier_frame(supplier["id"])
+                    sheet_name = self.safe_sheet(supplier["name"], used_sheets)
+                    self._write_xlsx_sheet(writer, sheet_name, frame)
+            self.statusBar().showMessage(f"Exportováno: {path}", 5000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Chyba exportu", str(exc))
+
+    def export_xlsx_folder(self):
+        suppliers = self.store.suppliers()
+        if not suppliers:
+            QMessageBox.information(self, "Export", "Nejsou nastaveni žádní dodavatelé.")
+            return
         out_dir = QFileDialog.getExistingDirectory(self, "Vybrat složku pro export", str(APP_DIR))
         if not out_dir:
             return
         target_dir = Path(out_dir)
+        prefix = slugify_filename(self.store.title())
+        ts = stamp()
         try:
+            summary = self._build_summary_frame()
             created_files = []
             summary_path = target_dir / f"{prefix}_Souhrn_{ts}.xlsx"
             with pd.ExcelWriter(summary_path, engine="openpyxl") as writer:
@@ -1643,21 +1655,7 @@ class MainWindow(QMainWindow):
 
             used_names: dict[str, int] = {}
             for supplier in suppliers:
-                rows = self.store.supplier_rows(supplier["id"])
-                frame = pd.DataFrame(
-                    [
-                        (
-                            r["ean"],
-                            r["title"] or "",
-                            r["price"],
-                            float(r["expected"]),
-                            int(r["counted"]),
-                            float(r["difference"]),
-                        )
-                        for r in rows
-                    ],
-                    columns=["EAN", "Název", "Cena", "Evidováno", "Napočítáno", "Rozdíl"],
-                )
+                frame = self._build_supplier_frame(supplier["id"])
                 base_name = self.safe_filename(supplier["name"])
                 key = base_name.lower()
                 count = used_names.get(key, 0) + 1
@@ -1668,10 +1666,8 @@ class MainWindow(QMainWindow):
                     self._write_xlsx_sheet(writer, self.safe_sheet(supplier["name"]), frame)
                 created_files.append(sup_path)
 
-            QMessageBox.information(
-                self,
-                "Export",
-                f"Vytvořeno {len(created_files)} souborů ve složce:\n{target_dir}",
+            self.statusBar().showMessage(
+                f"Exportováno {len(created_files)} souborů do: {target_dir}", 5000
             )
         except Exception as exc:
             QMessageBox.critical(self, "Chyba exportu", str(exc))
