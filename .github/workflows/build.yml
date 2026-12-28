@@ -26,7 +26,7 @@ jobs:
           . venv/bin/activate
           pip install -r requirements.txt
           pip install pytest
-          python -m pytest -v test_inventory
+          python -m pytest -v test_inventory.py
           pyinstaller bookstore-inventory.spec
 
       - name: Release
@@ -61,7 +61,7 @@ jobs:
         . venv/Scripts/activate
         pip install -r requirements.txt
         pip install pytest
-        python -m pytest -v test_inventory
+        python -m pytest -v test_inventory.py
         pyinstaller bookstore-inventory.spec
 
     - name: Release
