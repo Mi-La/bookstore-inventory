@@ -117,23 +117,50 @@ def fmt_price(value):
     return f"{v:.2f}".rstrip("0").rstrip(".") if not v.is_integer() else str(int(v))
 
 
-def load_frame(path, sheet=""):
+def load_frame(path, sheet="", header_row: int = 1):
+    header_idx = max(0, int(header_row or 1) - 1)
     ext = Path(path).suffix.lower()
     if ext == ".csv":
         error = None
         for enc in ("utf-8-sig", "cp1250", "latin1"):
             try:
                 return pd.read_csv(path, sep=None, engine="python", dtype=str,
-                                   keep_default_na=False, encoding=enc)
+                                   keep_default_na=False, encoding=enc,
+                                   skiprows=header_idx)
             except Exception as exc:
                 error = exc
         raise error
     if ext in (".xlsx", ".xlsm"):
         return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="openpyxl")
+                             keep_default_na=False, engine="openpyxl",
+                             header=header_idx)
     if ext == ".ods":
         return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="odf")
+                             keep_default_na=False, engine="odf",
+                             header=header_idx)
+    raise ValueError("Podporované formáty: CSV, XLSX, XLSM a ODS.")
+
+
+def load_preview(path, sheet="", nrows: int = 15):
+    ext = Path(path).suffix.lower()
+    if ext == ".csv":
+        error = None
+        for enc in ("utf-8-sig", "cp1250", "latin1"):
+            try:
+                return pd.read_csv(path, sep=None, engine="python", dtype=str,
+                                   keep_default_na=False, encoding=enc,
+                                   header=None, nrows=nrows)
+            except Exception as exc:
+                error = exc
+        raise error
+    if ext in (".xlsx", ".xlsm"):
+        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
+                             keep_default_na=False, engine="openpyxl",
+                             header=None, nrows=nrows)
+    if ext == ".ods":
+        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
+                             keep_default_na=False, engine="odf",
+                             header=None, nrows=nrows)
     raise ValueError("Podporované formáty: CSV, XLSX, XLSM a ODS.")
 
 
@@ -166,7 +193,8 @@ class Store:
             path TEXT NOT NULL, sheet TEXT NOT NULL DEFAULT '',
             ean_col TEXT NOT NULL, qty_col TEXT NOT NULL,
             title_col TEXT NOT NULL DEFAULT '',
-            price_col TEXT NOT NULL DEFAULT '');
+            price_col TEXT NOT NULL DEFAULT '',
+            header_row INTEGER NOT NULL DEFAULT 1);
         CREATE TABLE IF NOT EXISTS stock(
             supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
             ean TEXT NOT NULL, expected REAL NOT NULL DEFAULT 0,
@@ -189,6 +217,8 @@ class Store:
             self.db.execute("ALTER TABLE suppliers ADD COLUMN title_col TEXT NOT NULL DEFAULT ''")
         if "price_col" not in sup_cols:
             self.db.execute("ALTER TABLE suppliers ADD COLUMN price_col TEXT NOT NULL DEFAULT ''")
+        if "header_row" not in sup_cols:
+            self.db.execute("ALTER TABLE suppliers ADD COLUMN header_row INTEGER NOT NULL DEFAULT 1")
         stk_cols = [r["name"] for r in self.db.execute("PRAGMA table_info(stock)").fetchall()]
         if "title" not in stk_cols:
             self.db.execute("ALTER TABLE stock ADD COLUMN title TEXT NOT NULL DEFAULT ''")
@@ -269,7 +299,7 @@ class Store:
     def suppliers(self):
         return self.db.execute("SELECT * FROM suppliers ORDER BY name COLLATE NOCASE").fetchall()
 
-    def add_or_update_supplier(self, sid, name, path, sheet, ean_col, qty_col, frame, title_col="", price_col=""):
+    def add_or_update_supplier(self, sid, name, path, sheet, ean_col, qty_col, frame, title_col="", price_col="", header_row: int = 1):
         name = name.strip()
         if not name:
             raise ValueError("Název dodavatele nesmí být prázdný.")
@@ -307,14 +337,14 @@ class Store:
         cur = self.db.cursor()
         if sid is None:
             cur.execute(
-                "INSERT INTO suppliers(name,path,sheet,ean_col,qty_col,title_col,price_col) VALUES(?,?,?,?,?,?,?)",
-                (name, path, sheet, ean_col, qty_col, title_col, price_col),
+                "INSERT INTO suppliers(name,path,sheet,ean_col,qty_col,title_col,price_col,header_row) VALUES(?,?,?,?,?,?,?,?)",
+                (name, path, sheet, ean_col, qty_col, title_col, price_col, max(1, int(header_row or 1))),
             )
             sid = cur.lastrowid
         else:
             cur.execute(
-                "UPDATE suppliers SET name=?,path=?,sheet=?,ean_col=?,qty_col=?,title_col=?,price_col=? WHERE id=?",
-                (name, path, sheet, ean_col, qty_col, title_col, price_col, sid),
+                "UPDATE suppliers SET name=?,path=?,sheet=?,ean_col=?,qty_col=?,title_col=?,price_col=?,header_row=? WHERE id=?",
+                (name, path, sheet, ean_col, qty_col, title_col, price_col, max(1, int(header_row or 1)), sid),
             )
         old_rows = {
             r["ean"]: (int(r["counted"]), str(r["title"] or ""), r["price"])
@@ -750,40 +780,63 @@ class SupplierEditor(QDialog):
     def __init__(self, store, supplier=None, parent=None):
         super().__init__(parent)
         self.store, self.supplier, self.frame = store, supplier, None
+        self._preview_df = None
         self.setWindowTitle("Dodavatel")
-        self.resize(620, 250)
+        self.resize(760, 520)
         self.name = QLineEdit(supplier["name"] if supplier else "")
         self.path = QLineEdit(supplier["path"] if supplier else "")
         self.sheet = QComboBox()
+        self.header_row = QSpinBox()
+        self.header_row.setRange(1, 200)
+        initial_header = int(supplier["header_row"]) if supplier and "header_row" in supplier.keys() and supplier["header_row"] else 1
+        self.header_row.setValue(max(1, min(200, initial_header)))
         self.ean = QComboBox()
         self.qty = QComboBox()
         self.title_col = QComboBox()
         self.price_col = QComboBox()
+
         browse = QPushButton("Vybrat…")
         browse.clicked.connect(self.browse)
         pathrow = QHBoxLayout()
         pathrow.addWidget(self.path)
         pathrow.addWidget(browse)
+
         form = QFormLayout()
         form.addRow("Název:", self.name)
         form.addRow("Soubor:", pathrow)
         form.addRow("List:", self.sheet)
+        form.addRow("Řádek hlavičky:", self.header_row)
         form.addRow("Sloupec EAN:", self.ean)
         form.addRow("Sloupec evidovaného počtu:", self.qty)
         form.addRow("Sloupec název (volitelné):", self.title_col)
         form.addRow("Sloupec cena (volitelné):", self.price_col)
+
+        self.preview_table = QTableWidget(0, 0)
+        self.preview_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.preview_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.preview_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.preview_table.cellClicked.connect(self.on_preview_row_clicked)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.save)
         buttons.rejected.connect(self.reject)
+
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(QLabel("Náhled prvních 200 řádků (kliknutím vybereš hlavičku):"))
+        layout.addWidget(self.preview_table, 1)
         layout.addWidget(buttons)
+
         self.path.editingFinished.connect(self.refresh_file)
+        self.sheet.currentTextChanged.connect(self.on_sheet_changed)
+        self.header_row.valueChanged.connect(self.on_header_row_changed)
+
         if supplier:
             self.refresh_file(
                 supplier["sheet"], supplier["ean_col"], supplier["qty_col"],
                 supplier["title_col"] if "title_col" in supplier.keys() else "",
                 supplier["price_col"] if "price_col" in supplier.keys() else "",
+                initial_header,
             )
 
     def browse(self):
@@ -794,18 +847,80 @@ class SupplierEditor(QDialog):
             self.path.setText(path)
             self.refresh_file()
 
-    def refresh_file(self, preferred_sheet=None, preferred_ean=None, preferred_qty=None, preferred_title=None, preferred_price=None):
+    def on_sheet_changed(self, _text):
+        self.refresh_preview()
+        self.refresh_columns()
+
+    def on_header_row_changed(self, val):
+        self._select_and_scroll_preview_row(val - 1)
+        self.refresh_columns()
+
+    def on_preview_row_clicked(self, row, _col):
+        self.header_row.setValue(row + 1)
+
+    def _select_and_scroll_preview_row(self, target_idx: int):
+        rows = self.preview_table.rowCount()
+        if rows <= 0:
+            return
+        idx = max(0, min(target_idx, rows - 1))
+        self.preview_table.blockSignals(True)
+        self.preview_table.selectRow(idx)
+        item = self.preview_table.item(idx, 0)
+        if item is not None:
+            self.preview_table.scrollToItem(item, QTableWidget.PositionAtCenter)
+        self.preview_table.blockSignals(False)
+
+    def refresh_preview(self):
+        path = self.path.text().strip()
+        if not path or not Path(path).is_file():
+            self._preview_df = None
+            self.preview_table.setRowCount(0)
+            self.preview_table.setColumnCount(0)
+            return
+        try:
+            df = load_preview(path, self.sheet.currentText(), nrows=200)
+            self._preview_df = df
+            rows, cols = df.shape
+            self.preview_table.blockSignals(True)
+            self.preview_table.setRowCount(rows)
+            self.preview_table.setColumnCount(cols)
+            self.preview_table.setVerticalHeaderLabels([str(i + 1) for i in range(rows)])
+            for r in range(rows):
+                for c in range(cols):
+                    self.preview_table.setItem(r, c, QTableWidgetItem(str(df.iat[r, c] or "")))
+            self.preview_table.resizeColumnsToContents()
+            self.preview_table.blockSignals(False)
+            self._select_and_scroll_preview_row(self.header_row.value() - 1)
+        except Exception:
+            self._preview_df = None
+            self.preview_table.setRowCount(0)
+            self.preview_table.setColumnCount(0)
+
+    def _columns_from_preview(self, header_row: int) -> list[str] | None:
+        if self._preview_df is None:
+            return None
+        idx = max(0, int(header_row or 1) - 1)
+        if idx >= len(self._preview_df):
+            return None
+        raw = [str(v).strip() for v in self._preview_df.iloc[idx].tolist()]
+        seen: dict[str, int] = {}
+        cols: list[str] = []
+        for i, name in enumerate(raw):
+            base = name if name else f"Unnamed: {i}"
+            count = seen.get(base, 0)
+            seen[base] = count + 1
+            cols.append(base if count == 0 else f"{base}.{count}")
+        return cols
+
+    def refresh_columns(self, preferred_ean=None, preferred_qty=None, preferred_title=None, preferred_price=None):
         path = self.path.text().strip()
         if not path or not Path(path).is_file():
             return
         try:
-            sheets = get_sheets(path)
-            self.sheet.clear()
-            self.sheet.addItems(sheets)
-            if preferred_sheet in sheets:
-                self.sheet.setCurrentText(preferred_sheet)
-            frame = load_frame(path, self.sheet.currentText())
-            cols = [str(c) for c in frame.columns]
+            cols = self._columns_from_preview(self.header_row.value())
+            if cols is None:
+                frame = load_frame(path, self.sheet.currentText(), header_row=self.header_row.value())
+                cols = [str(c) for c in frame.columns]
             self.ean.clear()
             self.qty.clear()
             self.title_col.clear()
@@ -843,16 +958,39 @@ class SupplierEditor(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Načtení souboru", str(exc))
 
+    def refresh_file(self, preferred_sheet=None, preferred_ean=None, preferred_qty=None, preferred_title=None, preferred_price=None, preferred_header_row=None):
+        path = self.path.text().strip()
+        if not path or not Path(path).is_file():
+            return
+        try:
+            sheets = get_sheets(path)
+            self.sheet.blockSignals(True)
+            self.sheet.clear()
+            self.sheet.addItems(sheets)
+            if preferred_sheet in sheets:
+                self.sheet.setCurrentText(preferred_sheet)
+            self.sheet.blockSignals(False)
+            if preferred_header_row is not None:
+                self.header_row.blockSignals(True)
+                self.header_row.setValue(max(1, int(preferred_header_row)))
+                self.header_row.blockSignals(False)
+            self.refresh_preview()
+            self.refresh_columns(preferred_ean, preferred_qty, preferred_title, preferred_price)
+        except Exception as exc:
+            QMessageBox.warning(self, "Načtení souboru", str(exc))
+
     def save(self):
         try:
             path = self.path.text().strip()
-            self.frame = load_frame(path, self.sheet.currentText())
+            h_row = self.header_row.value()
+            self.frame = load_frame(path, self.sheet.currentText(), header_row=h_row)
             self.store.add_or_update_supplier(
                 self.supplier["id"] if self.supplier else None,
                 self.name.text(), path, self.sheet.currentText(),
                 self.ean.currentText(), self.qty.currentText(), self.frame,
                 title_col=self.title_col.currentText(),
-                price_col=self.price_col.currentText())
+                price_col=self.price_col.currentText(),
+                header_row=h_row)
         except Exception as exc:
             QMessageBox.warning(self, "Dodavatel", str(exc))
             return
