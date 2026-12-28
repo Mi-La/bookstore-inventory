@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-APP_DIR = Path.home() / ".local/share/inventura"
+APP_DIR = Path.home() / ".local/share/BookstoreInventory"
 DEFAULT_DB_FILE = APP_DIR / "inventura.sqlite3"
 BACKUP_DIR = APP_DIR / "backups"
 DB_BACKUP_DIR = BACKUP_DIR / "db"
@@ -1951,7 +1951,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Inventura")
+    app.setApplicationName("BookstoreInventory")
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
