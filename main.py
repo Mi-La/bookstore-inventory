@@ -25,8 +25,43 @@ DEFAULT_DB_FILE = APP_DIR / "inventura.sqlite3"
 BACKUP_DIR = APP_DIR / "backups"
 DB_BACKUP_DIR = BACKUP_DIR / "db"
 RECENT_FILES_FILE = APP_DIR / "recent_files.json"
+CONFIG_FILE = APP_DIR / "config.json"
 MAX_RECENT_FILES = 10
 MAX_DB_BACKUPS = 20
+
+
+def load_config() -> dict:
+    if not CONFIG_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def get_backup_dir() -> Path:
+    cfg = load_config()
+    raw = cfg.get("backup_dir")
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw).expanduser().resolve()
+    return BACKUP_DIR
+
+
+def set_backup_dir(path: Path | str) -> Path:
+    resolved = Path(path).expanduser().resolve()
+    cfg = load_config()
+    cfg["backup_dir"] = str(resolved)
+    save_config(cfg)
+    return resolved
 
 
 
@@ -539,19 +574,27 @@ class Store:
         """).fetchone()
         return row["total_pieces"], row["grouped_rows"], row["unique_eans"], row["undo_count"]
 
-    def backup_db(self, keep: int = MAX_DB_BACKUPS) -> Path:
-        DB_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    def backup_db(self, keep: int = MAX_DB_BACKUPS, backup_dir: Path | str | None = None) -> Path:
+        base_dir = Path(backup_dir).expanduser().resolve() if backup_dir is not None else get_backup_dir()
+        db_dir = base_dir / "db"
+        db_dir.mkdir(parents=True, exist_ok=True)
         prefix = slugify_filename(self.title())
-        path = DB_BACKUP_DIR / f"{prefix}_{stamp()}.sqlite3"
+        path = db_dir / f"{prefix}_{stamp()}.sqlite3"
         self.db.commit()
         dst = sqlite3.connect(path)
         try:
             self.db.backup(dst)
-        finally:
+        except Exception:
             dst.close()
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        dst.close()
         # Rotace: ponechat jen posledních `keep` DB záloh pro tuto inventuru
         existing = sorted(
-            DB_BACKUP_DIR.glob(f"{prefix}_*.sqlite3"),
+            db_dir.glob(f"{prefix}_*.sqlite3"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -562,21 +605,32 @@ class Store:
                 pass
         return path
 
-    def backup_csv(self):
+    def backup_csv(self, backup_dir: Path | str | None = None) -> Path:
+        base_dir = Path(backup_dir).expanduser().resolve() if backup_dir is not None else get_backup_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
         prefix = slugify_filename(self.title())
-        path = BACKUP_DIR / f"{prefix}_{stamp()}.csv"
+        path = base_dir / f"{prefix}_{stamp()}.csv"
         rows = self.db.execute("""
         SELECT s.name supplier,t.ean,t.title,t.price,t.expected evidence,t.counted napocitano,
                t.counted-t.expected rozdil
         FROM stock t JOIN suppliers s ON s.id=t.supplier_id
         ORDER BY s.name,t.ean
         """).fetchall()
-        with path.open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f, delimiter=";")
-            writer.writerow(["Dodavatel", "EAN", "Nazev", "Cena", "Evidovano", "Napocitano", "Rozdil"])
-            for r in rows:
-                writer.writerow([r["supplier"], r["ean"], r["title"] or "", fmt_price(r["price"]),
-                                 fmt_qty(r["evidence"]), r["napocitano"], fmt_qty(r["rozdil"])])
+        tmp_path = base_dir / f".{path.name}.tmp"
+        try:
+            with tmp_path.open("w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow(["Dodavatel", "EAN", "Nazev", "Cena", "Evidovano", "Napocitano", "Rozdil"])
+                for r in rows:
+                    writer.writerow([r["supplier"], r["ean"], r["title"] or "", fmt_price(r["price"]),
+                                     fmt_qty(r["evidence"]), r["napocitano"], fmt_qty(r["rozdil"])])
+            tmp_path.replace(path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return path
 
     def close(self):
@@ -1186,8 +1240,10 @@ class MainWindow(QMainWindow):
         export_single_action.triggered.connect(self.export_xlsx_single)
         export_folder_action = export_menu.addAction("Samostatné soubory do složky…")
         export_folder_action.triggered.connect(self.export_xlsx_folder)
-        backup_action = menu.addAction("Vytvořit CSV zálohu")
+        backup_action = menu.addAction("Vytvořit zálohu nyní")
         backup_action.triggered.connect(self.make_backup)
+        backup_dir_action = menu.addAction("Složka pro zálohy…")
+        backup_dir_action.triggered.connect(self.choose_backup_dir)
         menu.addSeparator()
         self.undo_action = menu.addAction("Zpět (Undo)")
         self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
@@ -1709,18 +1765,64 @@ class MainWindow(QMainWindow):
         self.stock_model.reload(self.store.grouped_stock())
         self._update_stats_and_undo()
 
-    def make_backup(self, silent=False):
+    def choose_backup_dir(self):
+        current_dir = get_backup_dir()
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Vybrat složku pro zálohy (např. synchronizovaný Google Disk)",
+            str(current_dir),
+        )
+        if not chosen:
+            return
+        target = Path(chosen).expanduser().resolve()
         try:
-            db_path = self.store.backup_db()
-            csv_path = self.store.backup_csv()
+            target.mkdir(parents=True, exist_ok=True)
+            test_file = target / ".inventura_write_test"
+            test_file.write_text("", encoding="utf-8")
+            test_file.unlink(missing_ok=True)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Nelze použít složku",
+                f"Do vybrané složky nelze zapisovat:\n{target}\n\n{exc}",
+            )
+            return
+        set_backup_dir(target)
+        self.statusBar().showMessage(f"Složka záloh nastavena: {target}", 5000)
+        self._focus_scan_input()
+
+    def make_backup(self, silent=False):
+        backup_dir = get_backup_dir()
+        errors: list[str] = []
+        db_path = None
+        csv_path = None
+        try:
+            db_path = self.store.backup_db(backup_dir=backup_dir)
+        except Exception as exc:
+            errors.append(f"SQLite záloha selhala: {exc}")
+        try:
+            csv_path = self.store.backup_csv(backup_dir=backup_dir)
+        except Exception as exc:
+            errors.append(f"CSV záloha selhala: {exc}")
+
+        if not errors:
             self.changes_since_backup = 0
             if not silent:
                 QMessageBox.information(
                     self, "Záloha vytvořena",
                     f"SQLite záloha:\n{db_path}\n\nCSV záloha:\n{csv_path}",
                 )
-        except Exception as exc:
-            QMessageBox.critical(self, "Chyba zálohy", str(exc))
+            return
+
+        err_text = "\n".join(errors)
+        if silent:
+            self.statusBar().showMessage(f"Chyba zálohy ({backup_dir}): {' | '.join(errors)}", 10000)
+        else:
+            QMessageBox.critical(
+                self,
+                "Chyba zálohy",
+                f"Složka: {backup_dir}\n\n{err_text}",
+            )
 
     def _build_summary_frame(self):
         return pd.DataFrame(
