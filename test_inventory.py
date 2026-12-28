@@ -1,0 +1,188 @@
+"""Regresní testy databázové vrstvy inventury. Spouštět z adresáře s main.py."""
+
+import sqlite3
+
+import pandas as pd
+import pytest
+
+import main
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    # Store vytváří i aplikační adresáře; v testech vše směřujeme do tmp_path.
+    monkeypatch.setattr(main, "APP_DIR", tmp_path / "app")
+    monkeypatch.setattr(main, "BACKUP_DIR", tmp_path / "app" / "backups")
+    monkeypatch.setattr(main, "DB_BACKUP_DIR", tmp_path / "app" / "backups" / "db")
+    s = main.Store(tmp_path / "inventory.sqlite3")
+    yield s
+    s.close()
+
+
+def add_supplier(store, name="Dodavatel A", rows=None):
+    if rows is None:
+        rows = [{"EAN": "8591234567890", "Množství": "10", "Název": "Testovací zboží", "Cena": "12,50"}]
+    frame = pd.DataFrame(rows)
+    store.add_or_update_supplier(
+        None, name, "source.xlsx", "", "EAN", "Množství", frame,
+        "Název" if "Název" in frame.columns else "",
+        "Cena" if "Cena" in frame.columns else "",
+    )
+    return store.suppliers()[-1]["id"]
+
+
+def counted(store, sid, ean):
+    row = store.stock_row(sid, ean)
+    return 0 if row is None else int(row["counted"])
+
+
+def test_import_aggregates_duplicate_eans_and_parses_values(store):
+    sid = add_supplier(store, rows=[
+        {"EAN": "8591234567890", "Množství": "2", "Název": "Položka", "Cena": "12,50"},
+        {"EAN": "8591234567890.0", "Množství": "3,5", "Název": "", "Cena": ""},
+        {"EAN": "", "Množství": "99", "Název": "", "Cena": ""},
+    ])
+    row = store.stock_row(sid, "8591234567890")
+    assert row["expected"] == pytest.approx(5.5)
+    assert row["title"] == "Položka"
+    assert row["price"] == pytest.approx(12.5)
+
+
+def test_import_rejects_invalid_columns_and_empty_data(store):
+    with pytest.raises(ValueError):
+        store.add_or_update_supplier(None, "A", "x", "", "EAN", "EAN", pd.DataFrame({"EAN": ["1"]}))
+    with pytest.raises(ValueError):
+        store.add_or_update_supplier(None, "A", "x", "", "EAN", "Qty", pd.DataFrame({"EAN": [""]}))
+
+
+def test_supplier_refresh_preserves_count_and_metadata_for_existing_ean(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 4)
+    store.add_or_update_supplier(sid, "Dodavatel A", "new.xlsx", "", "EAN", "Množství",
+        pd.DataFrame([{"EAN": "8591234567890", "Množství": "15", "Název": "Nový název", "Cena": "20"}]),
+        "Název", "Cena")
+    row = store.stock_row(sid, "8591234567890")
+    assert row["counted"] == 4
+    assert row["expected"] == 15
+    assert row["title"] == "Nový název"
+    assert row["price"] == pytest.approx(20)
+
+
+def test_supplier_refresh_keeps_counted_ean_missing_from_new_source(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 3)
+    store.add_or_update_supplier(sid, "Dodavatel A", "new.xlsx", "", "EAN", "Množství",
+        pd.DataFrame([{"EAN": "111", "Množství": "7"}]))
+    old = store.stock_row(sid, "8591234567890")
+    assert old is not None
+    assert old["expected"] == 0
+    assert old["counted"] == 3
+    assert store.stock_row(sid, "111")["expected"] == 7
+
+
+def test_increment_and_statistics(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 2)
+    store.increment(sid, "8591234567890", 3)
+    assert counted(store, sid, "8591234567890") == 5
+    assert tuple(store.scan_stats()) == (5, 1, 1, 2)
+
+
+def test_increment_rejects_zero_and_negative_quantity(store):
+    sid = add_supplier(store)
+    for qty in (0, -1):
+        with pytest.raises(ValueError):
+            store.increment(sid, "8591234567890", qty)
+
+
+def test_undo_redo_restores_count_and_history(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 4)
+    store.increment(sid, "8591234567890", 2)
+    store.undo()
+    assert counted(store, sid, "8591234567890") == 4
+    assert store.can_redo()
+    store.redo()
+    assert counted(store, sid, "8591234567890") == 6
+    assert not store.can_redo()
+    assert store.scan_stats()[3] == 2
+
+
+def test_manual_count_change_is_recorded_and_undoable(store):
+    sid = add_supplier(store)
+    assert store.set_counted(sid, "8591234567890", 7) == 7
+    assert counted(store, sid, "8591234567890") == 7
+    assert store.scan_stats()[3] == 1
+    store.undo()
+    assert counted(store, sid, "8591234567890") == 0
+    store.redo()
+    assert counted(store, sid, "8591234567890") == 7
+
+
+def test_manual_count_rejects_negative_and_noop_is_not_recorded(store):
+    sid = add_supplier(store)
+    with pytest.raises(ValueError):
+        store.set_counted(sid, "8591234567890", -1)
+    assert store.set_counted(sid, "8591234567890", 0) == 0
+    assert store.scan_stats()[3] == 0
+
+
+def test_new_action_clears_redo_history(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 2)
+    store.undo()
+    assert store.can_redo()
+    store.increment(sid, "8591234567890", 1)
+    assert not store.can_redo()
+    assert counted(store, sid, "8591234567890") == 1
+
+
+def test_item_metadata_can_be_updated_for_one_or_all_suppliers(store):
+    sid1 = add_supplier(store, "Dodavatel A")
+    sid2 = add_supplier(store, "Dodavatel B")
+    store.set_item_meta(sid1, "8591234567890", title="Společný název", price=33)
+    assert store.stock_row(sid2, "8591234567890")["title"] == "Společný název"
+    store.set_item_meta(sid1, "8591234567890", title="Jen A", price=10,
+                        update_all_suppliers_for_ean=False)
+    assert store.stock_row(sid1, "8591234567890")["title"] == "Jen A"
+    assert store.stock_row(sid2, "8591234567890")["title"] == "Společný název"
+
+
+def test_reset_inventory_keeps_suppliers_and_expected_stock(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 3)
+    store.reset_inventory()
+    row = store.stock_row(sid, "8591234567890")
+    assert row["counted"] == 0
+    assert row["expected"] == 10
+    assert store.scan_stats()[3] == 0
+    assert len(store.suppliers()) == 1
+
+
+def test_save_as_copy_preserves_inventory_and_title(store, tmp_path):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 5)
+    target = tmp_path / "copy.sqlite3"
+    store.save_as_copy(target, "Kopie inventury")
+    assert store.db_path == target
+    assert store.title() == "Kopie inventury"
+    assert counted(store, sid, "8591234567890") == 5
+
+
+def test_csv_backup_contains_counted_values(store):
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 2)
+    path = store.backup_csv()
+    content = path.read_text(encoding="utf-8-sig")
+    assert "8591234567890" in content
+    assert "Dodavatel A" in content
+    assert ";2;" in content
+
+
+@pytest.mark.xfail(strict=False, reason="Známé omezení: scans.supplier_id nemá ON DELETE CASCADE.")
+def test_deleting_supplier_with_scan_should_not_leave_orphaned_history(store):
+    """Tento test je záměrně XFAIL, dokud nebude rozhodnuto o chování historie."""
+    sid = add_supplier(store)
+    store.increment(sid, "8591234567890", 1)
+    store.delete_supplier(sid)
+    assert store.db.execute("SELECT COUNT(*) FROM scans WHERE supplier_id=?", (sid,)).fetchone()[0] == 0
