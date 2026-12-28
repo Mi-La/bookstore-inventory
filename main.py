@@ -656,10 +656,26 @@ class GroupedStockModel(QAbstractTableModel):
         return 0 if parent.isValid() else 6
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+        if not index.isValid():
             return None
         _, ean, title, price, supplier, counted, expected = self._rows[index.row()]
         col = index.column()
+        if role == Qt.ItemDataRole.UserRole:
+            if col == 0:
+                return ean.lower()
+            if col == 1:
+                return title.lower()
+            if col == 2:
+                return float("-inf") if price is None else float(price)
+            if col == 3:
+                return supplier.lower()
+            if col == 4:
+                return int(counted)
+            if col == 5:
+                return float(expected)
+            return None
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+            return None
         if col == 0:
             return ean
         if col == 1:
@@ -1190,10 +1206,14 @@ class MainWindow(QMainWindow):
         self.stock_proxy.setSourceModel(self.stock_model)
         self.stock_proxy.setFilterKeyColumn(-1)
         self.stock_proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.stock_proxy.setSortRole(Qt.ItemDataRole.UserRole)
+        self.stock_proxy.setDynamicSortFilter(True)
         self.filter_input.textChanged.connect(self.on_filter_changed)
 
         self.history = QTableView()
         self.history.setModel(self.stock_proxy)
+        self.history.setSortingEnabled(True)
+        self.history.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.history.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.history.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.history.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
