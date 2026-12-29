@@ -916,9 +916,12 @@ class SupplierEditor(QDialog):
         super().__init__(parent)
         self.store, self.supplier, self.frame = store, supplier, None
         self._preview_df = None
+        self._auto_name = ""
+        self._name_manually_edited = bool(supplier)
         self.setWindowTitle("Dodavatel")
         self.resize(760, 520)
         self.name = QLineEdit(supplier["name"] if supplier else "")
+        self.name.textEdited.connect(self._on_name_edited)
         self.path = QLineEdit(supplier["path"] if supplier else "")
         self.sheet = QComboBox()
         self.header_row = QSpinBox()
@@ -982,7 +985,21 @@ class SupplierEditor(QDialog):
             self.path.setText(path)
             self.refresh_file()
 
-    def on_sheet_changed(self, _text):
+    def _on_name_edited(self, text: str):
+        self._name_manually_edited = bool(text.strip()) and text.strip() != self._auto_name
+
+    def _apply_default_name_from_sheet(self, sheet_name: str):
+        if self.supplier or self._name_manually_edited:
+            return
+        candidate = (sheet_name or "").strip()
+        if candidate:
+            self._auto_name = candidate
+            self.name.blockSignals(True)
+            self.name.setText(candidate)
+            self.name.blockSignals(False)
+
+    def on_sheet_changed(self, text):
+        self._apply_default_name_from_sheet(text)
         self.refresh_preview()
         self.refresh_columns()
 
@@ -1105,6 +1122,7 @@ class SupplierEditor(QDialog):
             if preferred_sheet in sheets:
                 self.sheet.setCurrentText(preferred_sheet)
             self.sheet.blockSignals(False)
+            self._apply_default_name_from_sheet(self.sheet.currentText())
             if preferred_header_row is not None:
                 self.header_row.blockSignals(True)
                 self.header_row.setValue(max(1, int(preferred_header_row)))
