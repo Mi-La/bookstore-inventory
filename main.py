@@ -180,14 +180,8 @@ def load_frame(path, sheet="", header_row: int = 1):
             except Exception as exc:
                 error = exc
         raise error
-    if ext in (".xlsx", ".xlsm"):
-        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="openpyxl",
-                             header=header_idx)
-    if ext == ".ods":
-        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="odf",
-                             header=header_idx)
+    if ext in (".xlsx", ".xlsm", ".ods"):
+        return WORKBOOK_CACHE.get_frame(path, sheet=sheet, header_row=header_row)
     raise ValueError("Podporované formáty: CSV, XLSX, XLSM a ODS.")
 
 
@@ -203,20 +197,71 @@ def load_preview(path, sheet="", nrows: int = 15):
             except Exception as exc:
                 error = exc
         raise error
-    if ext in (".xlsx", ".xlsm"):
-        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="openpyxl",
-                             header=None, nrows=nrows)
-    if ext == ".ods":
-        return pd.read_excel(path, sheet_name=sheet or 0, dtype=str,
-                             keep_default_na=False, engine="odf",
-                             header=None, nrows=nrows)
+    if ext in (".xlsx", ".xlsm", ".ods"):
+        full_df = WORKBOOK_CACHE.get_frame(path, sheet=sheet, header_row=1)
+        if full_df.empty:
+            return pd.DataFrame()
+        header_df = pd.DataFrame([list(full_df.columns)])
+        body_df = full_df.iloc[:max(0, nrows - 1)].copy()
+        body_df.columns = range(len(body_df.columns))
+        return pd.concat([header_df, body_df], ignore_index=True)
     raise ValueError("Podporované formáty: CSV, XLSX, XLSM a ODS.")
+
+
+class _WorkbookCache:
+    def __init__(self):
+        self._key: tuple[str, float, int] | None = None
+        self._excel_file: pd.ExcelFile | None = None
+        self._frames: dict[tuple[str, int], pd.DataFrame] = {}
+
+    def _file_key(self, path: Path | str) -> tuple[str, float, int]:
+        p = Path(path).expanduser().resolve()
+        st = p.stat()
+        return (str(p), st.st_mtime, st.st_size)
+
+    def get_excel_file(self, path: Path | str) -> pd.ExcelFile:
+        key = self._file_key(path)
+        if self._key != key or self._excel_file is None:
+            if self._excel_file is not None:
+                try:
+                    self._excel_file.close()
+                except Exception:
+                    pass
+            ext = Path(path).suffix.lower()
+            engine = "odf" if ext == ".ods" else "openpyxl"
+            self._excel_file = pd.ExcelFile(path, engine=engine)
+            self._frames.clear()
+            self._key = key
+        return self._excel_file
+
+    def sheet_names(self, path: Path | str) -> list[str]:
+        return list(self.get_excel_file(path).sheet_names)
+
+    def get_frame(self, path: Path | str, sheet="", header_row: int = 1) -> pd.DataFrame:
+        header_idx = max(0, int(header_row or 1) - 1)
+        sheet_key = sheet or 0
+        cache_key = (str(sheet_key), header_idx)
+        key = self._file_key(path)
+        if self._key == key and cache_key in self._frames:
+            return self._frames[cache_key]
+        excel = self.get_excel_file(path)
+        df = pd.read_excel(
+            excel,
+            sheet_name=sheet_key,
+            dtype=str,
+            keep_default_na=False,
+            header=header_idx,
+        )
+        self._frames[cache_key] = df
+        return df
+
+
+WORKBOOK_CACHE = _WorkbookCache()
 
 
 def get_sheets(path):
     if Path(path).suffix.lower() in (".xlsx", ".xlsm", ".ods"):
-        return list(pd.ExcelFile(path).sheet_names)
+        return WORKBOOK_CACHE.sheet_names(path)
     return [""]
 
 
@@ -362,21 +407,27 @@ class Store:
         totals = defaultdict(int)
         titles: dict[str, str] = {}
         prices: dict[str, float] = {}
-        for _, row in frame.iterrows():
-            ean = ean_text(row.get(ean_col, ""))
+        ean_vals = frame[ean_col].tolist()
+        qty_vals = frame[qty_col].tolist()
+        has_title = bool(title_col and title_col in frame.columns)
+        has_price = bool(price_col and price_col in frame.columns)
+        title_vals = frame[title_col].tolist() if has_title else [None] * len(ean_vals)
+        price_vals = frame[price_col].tolist() if has_price else [None] * len(ean_vals)
+        for raw_ean, raw_qty, raw_title, raw_price in zip(ean_vals, qty_vals, title_vals, price_vals):
+            ean = ean_text(raw_ean)
             if not ean:
                 continue
             try:
-                totals[ean] += qty_value(row.get(qty_col, 0))
+                totals[ean] += qty_value(raw_qty)
             except (ValueError, TypeError):
                 continue
-            if title_col and title_col in frame.columns and not titles.get(ean):
-                t_val = str(row.get(title_col, "") or "").strip()
+            if has_title and not titles.get(ean):
+                t_val = str(raw_title or "").strip()
                 if t_val:
                     titles[ean] = t_val
-            if price_col and price_col in frame.columns and ean not in prices:
+            if has_price and ean not in prices:
                 try:
-                    p_val = price_value(row.get(price_col, ""))
+                    p_val = price_value(raw_price)
                     if p_val is not None:
                         prices[ean] = p_val
                 except (ValueError, TypeError):
@@ -401,20 +452,19 @@ class Store:
             for r in cur.execute("SELECT ean,counted,title,price FROM stock WHERE supplier_id=?", (sid,))
         }
         cur.execute("DELETE FROM stock WHERE supplier_id=?", (sid,))
+        insert_rows = []
         for ean, expected in totals.items():
             old_counted, old_title, old_price = old_rows.get(ean, (0, "", None))
             new_title = titles.get(ean) or old_title
             new_price = prices[ean] if ean in prices else old_price
-            cur.execute(
-                "INSERT INTO stock(supplier_id,ean,expected,counted,title,price) VALUES(?,?,?,?,?,?)",
-                (sid, ean, expected, old_counted, new_title, new_price),
-            )
+            insert_rows.append((sid, ean, expected, old_counted, new_title, new_price))
         for ean, (old_counted, old_title, old_price) in old_rows.items():
             if ean not in totals and old_counted:
-                cur.execute(
-                    "INSERT INTO stock(supplier_id,ean,expected,counted,title,price) VALUES(?,?,0,?,?,?)",
-                    (sid, ean, old_counted, old_title, old_price),
-                )
+                insert_rows.append((sid, ean, 0, old_counted, old_title, old_price))
+        cur.executemany(
+            "INSERT INTO stock(supplier_id,ean,expected,counted,title,price) VALUES(?,?,?,?,?,?)",
+            insert_rows,
+        )
         self.db.commit()
 
     def delete_supplier(self, sid):
