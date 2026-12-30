@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shutil
+import subprocess
 import sqlite3
 import sys
 from collections import defaultdict
@@ -16,8 +18,9 @@ from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QSpinBox, QStyledItemDelegate, QTableView, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QListWidget, QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter,
+    QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 APP_DIR = Path.home() / ".local/share/BookstoreInventory"
@@ -629,6 +632,17 @@ class Store:
         WHERE t.supplier_id=? AND t.ean=?
         """, (sid, ean)).fetchone()
 
+    def recent_scans(self, limit: int = 100):
+        return self.db.execute("""
+        SELECT sc.id, sc.ean, sc.delta, sc.scanned_at, s.name supplier,
+               COALESCE(st.title, '') title
+        FROM scans sc
+        LEFT JOIN suppliers s ON s.id = sc.supplier_id
+        LEFT JOIN stock st ON st.supplier_id = sc.supplier_id AND st.ean = sc.ean
+        ORDER BY sc.id DESC
+        LIMIT ?
+        """, (int(limit),)).fetchall()
+
     def scan_stats(self):
         row = self.db.execute("""
         SELECT COALESCE(SUM(CASE WHEN counted > 0 THEN counted ELSE 0 END), 0) total_pieces,
@@ -1228,7 +1242,7 @@ class MainWindow(QMainWindow):
         self.current_ean = ""
         self.last_supplier_by_ean = {}
         self.changes_since_backup = 0
-        self.resize(980, 700)
+        self.resize(1200, 700)
 
         self.scan = QLineEdit()
         self.scan.setPlaceholderText("Naskenuj EAN a čtečka odešle Enter…")
@@ -1322,8 +1336,24 @@ class MainWindow(QMainWindow):
         bottom_bar.addWidget(self.editable_checkbox)
         bottom_bar.addStretch(1)
 
+        self.log_list = QListWidget()
+        self.log_list.setMinimumWidth(260)
+        self.log_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+
+        log_panel = QWidget()
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        log_layout.addWidget(QLabel("Log posledních akcí:"))
+        log_layout.addWidget(self.log_list, 1)
+
+        content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        content_splitter.addWidget(self.history)
+        content_splitter.addWidget(log_panel)
+        content_splitter.setStretchFactor(0, 3)
+        content_splitter.setStretchFactor(1, 1)
+
         layout.addLayout(history_bar)
-        layout.addWidget(self.history, 1)
+        layout.addWidget(content_splitter, 1)
         layout.addLayout(bottom_bar)
         self.setCentralWidget(central)
 
@@ -1397,6 +1427,44 @@ class MainWindow(QMainWindow):
             )
         self.undo_action.setEnabled(undo_count > 0)
         self.redo_action.setEnabled(self.store.can_redo())
+        self._refresh_log()
+
+    def _play_not_found_sound(self):
+        sound_candidates = [
+            "/usr/share/sounds/freedesktop/stereo/dialog-error.oga",
+            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+            "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+        ]
+        sound_file = next((p for p in sound_candidates if Path(p).is_file()), None)
+        if sound_file:
+            for player in ("pw-play", "paplay", "ogg123"):
+                if shutil.which(player):
+                    try:
+                        subprocess.Popen(
+                            [player, sound_file],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        return
+                    except OSError:
+                        pass
+        QApplication.beep()
+
+    def _refresh_log(self, limit: int = 100):
+        if not hasattr(self, "log_list"):
+            return
+        self.log_list.clear()
+        for row in self.store.recent_scans(limit=limit):
+            ts = str(row["scanned_at"] or "")
+            time_part = ts.split("T", 1)[1] if "T" in ts else ts
+            delta = int(row["delta"]) if row["delta"] is not None else 1
+            supplier = str(row["supplier"] or "?")
+            ean = str(row["ean"])
+            title = " ".join(str(row["title"] or "").split())
+            if len(title) > 36:
+                title = title[:35].rstrip() + "…"
+            suffix = f" — {title}" if title else ""
+            item = self.log_list.addItem(f"[{time_part}] {ean} ({delta:+d} ks) — {supplier}{suffix}")
 
     def _scroll_to_item(self, supplier_id: int, ean: str):
         src_row = self.stock_model.find_row(supplier_id, ean)
@@ -1798,12 +1866,16 @@ class MainWindow(QMainWindow):
         auto_insert = self.auto_insert_checkbox.isChecked()
 
         chosen_sid = None
-        if len(matches) == 1:
+        if len(matches) == 0 and ask_if_multiple:
+            self._play_not_found_sound()
+            self.statusBar().showMessage(f"EAN {ean} nebyl nalezen u žádného dodavatele.", 4000)
+        elif len(matches) == 1:
             chosen_sid = matches[0]["supplier_id"]
             if auto_insert and ask_if_multiple:
                 self._insert_ean_for_supplier(ean, chosen_sid, 1, skip_over_warning=True)
                 return
         elif len(matches) > 1 and ask_if_multiple:
+            self._play_not_found_sound()
             dlg = SupplierChoiceDialog(ean, matches, self)
             if dlg.exec() and dlg.selected_supplier_id is not None:
                 chosen_sid = dlg.selected_supplier_id
