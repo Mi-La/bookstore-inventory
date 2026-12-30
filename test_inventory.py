@@ -97,7 +97,7 @@ def test_increment_and_statistics(store):
     store.increment(sid, "8591234567890", 2)
     store.increment(sid, "8591234567890", 3)
     assert counted(store, sid, "8591234567890") == 5
-    assert tuple(store.scan_stats()) == (5, 1, 1, 2)
+    assert tuple(store.scan_stats()) == (5, 10, 1, 1, 1, 2)
 
 
 def test_increment_rejects_zero_and_negative_quantity(store):
@@ -117,14 +117,14 @@ def test_undo_redo_restores_count_and_history(store):
     store.redo()
     assert counted(store, sid, "8591234567890") == 6
     assert not store.can_redo()
-    assert store.scan_stats()[3] == 2
+    assert store.scan_stats()[5] == 2
 
 
 def test_manual_count_change_is_recorded_and_undoable(store):
     sid = add_supplier(store)
     assert store.set_counted(sid, "8591234567890", 7) == 7
     assert counted(store, sid, "8591234567890") == 7
-    assert store.scan_stats()[3] == 1
+    assert store.scan_stats()[5] == 1
     store.undo()
     assert counted(store, sid, "8591234567890") == 0
     store.redo()
@@ -136,7 +136,7 @@ def test_manual_count_rejects_negative_and_noop_is_not_recorded(store):
     with pytest.raises(ValueError):
         store.set_counted(sid, "8591234567890", -1)
     assert store.set_counted(sid, "8591234567890", 0) == 0
-    assert store.scan_stats()[3] == 0
+    assert store.scan_stats()[5] == 0
 
 
 def test_new_action_clears_redo_history(store):
@@ -167,7 +167,7 @@ def test_reset_inventory_keeps_suppliers_and_expected_stock(store):
     row = store.stock_row(sid, "8591234567890")
     assert row["counted"] == 0
     assert row["expected"] == 10
-    assert store.scan_stats()[3] == 0
+    assert store.scan_stats()[5] == 0
     assert len(store.suppliers()) == 1
 
 
@@ -231,3 +231,32 @@ def test_deleting_supplier_with_scan_removes_scan_history(store):
     store.increment(sid, "8591234567890", 1)
     store.delete_supplier(sid)
     assert store.db.execute("SELECT COUNT(*) FROM scans WHERE supplier_id=?", (sid,)).fetchone()[0] == 0
+
+
+def test_scan_stats_tracks_expected_and_counted_across_suppliers(store):
+    sid1 = add_supplier(store, "Dodavatel A", [
+        {"EAN": "111", "Množství": "10"},
+        {"EAN": "222", "Množství": "5"},
+    ])
+    sid2 = add_supplier(store, "Dodavatel B", [
+        {"EAN": "222", "Množství": "3"},
+        {"EAN": "333", "Množství": "4"},
+    ])
+    store.increment(sid1, "111", 4)
+    store.increment(sid2, "222", 2)
+    # total_pieces=6, expected_pieces=22, grouped_rows=2, unique_eans=2, expected_eans=3, undo_count=2
+    assert tuple(store.scan_stats()) == (6, 22, 2, 2, 3, 2)
+
+
+def test_supplier_remaining_stats_ignores_overcounted_and_zero_expected(store):
+    sid = add_supplier(store, "Dodavatel A", [
+        {"EAN": "111", "Množství": "10"},
+        {"EAN": "222", "Množství": "5"},
+        {"EAN": "333", "Množství": "2"},
+    ])
+    store.increment(sid, "111", 4)   # zbývá 6 ks (111) + 2 ks (333) = 8 ks, 2 produkty
+    store.increment(sid, "222", 7)   # přepočítáno -> zbývá 0 ks
+    store.increment(sid, "999", 3)   # neevidovaný EAN -> zbývá 0 ks
+    assert store.supplier_remaining_stats(sid) == (2, 8)
+    store.increment(sid, "333", 1)   # zbývá 6 ks (111) + 1 ks (333) = 7 ks, 2 produkty
+    assert store.supplier_remaining_stats(sid) == (2, 7)
