@@ -646,12 +646,30 @@ class Store:
     def scan_stats(self):
         row = self.db.execute("""
         SELECT COALESCE(SUM(CASE WHEN counted > 0 THEN counted ELSE 0 END), 0) total_pieces,
+               COALESCE(SUM(CASE WHEN expected > 0 THEN expected ELSE 0 END), 0) expected_pieces,
                COUNT(CASE WHEN counted > 0 THEN 1 END) grouped_rows,
                COUNT(DISTINCT CASE WHEN counted > 0 THEN ean END) unique_eans,
+               COUNT(DISTINCT CASE WHEN expected > 0 THEN ean END) expected_eans,
                (SELECT COUNT(*) FROM scans) undo_count
         FROM stock
         """).fetchone()
-        return row["total_pieces"], row["grouped_rows"], row["unique_eans"], row["undo_count"]
+        return (
+            row["total_pieces"],
+            row["expected_pieces"],
+            row["grouped_rows"],
+            row["unique_eans"],
+            row["expected_eans"],
+            row["undo_count"],
+        )
+
+    def supplier_remaining_stats(self, supplier_id: int) -> tuple[int, int]:
+        row = self.db.execute("""
+        SELECT COUNT(CASE WHEN expected > counted THEN 1 END) remaining_products,
+               COALESCE(SUM(CASE WHEN expected > counted THEN expected - counted ELSE 0 END), 0) remaining_pieces
+        FROM stock
+        WHERE supplier_id = ?
+        """, (int(supplier_id),)).fetchone()
+        return int(row["remaining_products"]), int(row["remaining_pieces"])
 
     def backup_db(self, keep: int = MAX_DB_BACKUPS, backup_dir: Path | str | None = None) -> Path:
         base_dir = Path(backup_dir).expanduser().resolve() if backup_dir is not None else get_backup_dir()
@@ -1415,15 +1433,22 @@ class MainWindow(QMainWindow):
         self.scan.setFocus(Qt.FocusReason.TabFocusReason)
 
     def _update_stats_and_undo(self):
-        total_pieces, grouped_rows, unique_eans, undo_count = self.store.scan_stats()
+        (
+            total_pieces,
+            expected_pieces,
+            grouped_rows,
+            unique_eans,
+            expected_eans,
+            undo_count,
+        ) = self.store.scan_stats()
         visible = self.stock_proxy.rowCount()
         if self.filter_input.text().strip():
             self.stats_label.setText(
-                f"Zobrazeno: {visible} / Řádků celkem: {grouped_rows} | Produktů (EAN): {unique_eans} | Kusů: {total_pieces}"
+                f"Zobrazeno: {visible} / Řádků: {grouped_rows} | Produktů: {unique_eans} / {expected_eans} | Kusů: {total_pieces} / {expected_pieces}"
             )
         else:
             self.stats_label.setText(
-                f"Řádků celkem: {grouped_rows} | Produktů (EAN): {unique_eans} | Kusů: {total_pieces}"
+                f"Řádků: {grouped_rows} | Produktů: {unique_eans} / {expected_eans} | Kusů: {total_pieces} / {expected_pieces}"
             )
         self.undo_action.setEnabled(undo_count > 0)
         self.redo_action.setEnabled(self.store.can_redo())
@@ -1863,7 +1888,11 @@ class MainWindow(QMainWindow):
         self.current_ean = ""
         self.qty_spin.setValue(1)
         self._sync_add_button_text(1)
-        self.statusBar().showMessage(f"Přidáno: {ean} (+{qty} ks) — {row['name']}", 3500)
+        rem_products, rem_pieces = self.store.supplier_remaining_stats(sid)
+        self.statusBar().showMessage(
+            f"Přidáno: {ean} (+{qty} ks) — {row['name']} | Zbývá u dodavatele: {rem_products} produktů ({rem_pieces} ks)",
+            7000,
+        )
         self._focus_scan_input()
         return True
 
