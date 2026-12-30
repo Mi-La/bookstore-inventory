@@ -1430,24 +1430,32 @@ class MainWindow(QMainWindow):
         self._refresh_log()
 
     def _play_not_found_sound(self):
-        sound_candidates = [
-            "/usr/share/sounds/freedesktop/stereo/dialog-error.oga",
-            "/usr/share/sounds/freedesktop/stereo/bell.oga",
-            "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
-        ]
-        sound_file = next((p for p in sound_candidates if Path(p).is_file()), None)
-        if sound_file:
-            for player in ("pw-play", "paplay", "ogg123"):
-                if shutil.which(player):
-                    try:
-                        subprocess.Popen(
-                            [player, sound_file],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        return
-                    except OSError:
-                        pass
+        if sys.platform.startswith("win"):
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                return
+            except Exception:
+                pass
+        else:
+            sound_candidates = [
+                "/usr/share/sounds/freedesktop/stereo/dialog-error.oga",
+                "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+            ]
+            sound_file = next((p for p in sound_candidates if Path(p).is_file()), None)
+            if sound_file:
+                for player in ("pw-play", "paplay", "ogg123"):
+                    if shutil.which(player):
+                        try:
+                            subprocess.Popen(
+                                [player, sound_file],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            return
+                        except OSError:
+                            pass
         QApplication.beep()
 
     def _refresh_log(self, limit: int = 100):
