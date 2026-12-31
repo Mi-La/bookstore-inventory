@@ -1462,7 +1462,6 @@ class MainWindow(QMainWindow):
 
         self.supplier_combo = QComboBox()
         self.supplier_combo.currentIndexChanged.connect(self.update_selected_info)
-        self.supplier_info = QLabel(" ")
 
         self.qty_spin = QSpinBox()
         self.qty_spin.setRange(1, 99999)
@@ -1495,7 +1494,6 @@ class MainWindow(QMainWindow):
 
         selection = QFormLayout()
         selection.addRow("Dodavatel:", self.supplier_combo)
-        selection.addRow("Evidence / napočítáno / zbývá:", self.supplier_info)
         selection.addRow("Počet kusů:", add_row)
 
         self.filter_input = QLineEdit()
@@ -1699,7 +1697,6 @@ class MainWindow(QMainWindow):
         self.supplier_combo.blockSignals(True)
         self.supplier_combo.clear()
         self.supplier_combo.blockSignals(False)
-        self.supplier_info.setText(" ")
         self.add_button.setEnabled(False)
         self.qty_spin.setEnabled(False)
         self.qty_spin.setValue(1)
@@ -1971,7 +1968,6 @@ class MainWindow(QMainWindow):
                         self.supplier_combo.blockSignals(True)
                         self.supplier_combo.clear()
                         self.supplier_combo.blockSignals(False)
-                        self.supplier_info.setText(" ")
                         self.add_button.setEnabled(False)
                         self.qty_spin.setEnabled(False)
                         self.qty_spin.setValue(1)
@@ -2065,7 +2061,6 @@ class MainWindow(QMainWindow):
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
-        self.supplier_info.setText(" ")
         self.add_button.setEnabled(False)
         self.qty_spin.setEnabled(False)
         self.qty_spin.setValue(1)
@@ -2171,7 +2166,6 @@ class MainWindow(QMainWindow):
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
-        self.supplier_info.setText(" ")
         self.add_button.setEnabled(False)
         self.qty_spin.setEnabled(False)
         self.qty_spin.setValue(1)
@@ -2200,7 +2194,6 @@ class MainWindow(QMainWindow):
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
-        self.supplier_info.setText(" ")
         self.add_button.setEnabled(False)
         self.qty_spin.setEnabled(False)
         self.qty_spin.setValue(1)
@@ -2279,7 +2272,6 @@ class MainWindow(QMainWindow):
         self.supplier_combo.blockSignals(True)
         self.supplier_combo.clear()
         self.supplier_combo.blockSignals(False)
-        self.supplier_info.setText(" ")
         self.add_button.setEnabled(False)
         self.qty_spin.setEnabled(False)
         self.qty_spin.setValue(1)
@@ -2348,7 +2340,6 @@ class MainWindow(QMainWindow):
                 self.supplier_combo.blockSignals(True)
                 self.supplier_combo.clear()
                 self.supplier_combo.blockSignals(False)
-                self.supplier_info.setText(" ")
                 self.add_button.setEnabled(False)
                 self.qty_spin.setEnabled(False)
                 self.qty_spin.setValue(1)
@@ -2360,7 +2351,6 @@ class MainWindow(QMainWindow):
             self.supplier_combo.blockSignals(True)
             self.supplier_combo.clear()
             self.supplier_combo.blockSignals(False)
-            self.supplier_info.setText(" ")
             self.add_button.setEnabled(False)
             self.qty_spin.setEnabled(False)
             self.qty_spin.setValue(1)
@@ -2462,7 +2452,6 @@ class MainWindow(QMainWindow):
             self.scan.clear()
             self.current_ean = ""
             self.supplier_combo.clear()
-            self.supplier_info.setText(" ")
             self.add_button.setEnabled(False)
             self.qty_spin.setEnabled(False)
             self.statusBar().showMessage(f"EAN {ean} byl smazán — horní pole vyčištěno.", 3500)
@@ -2596,12 +2585,9 @@ class MainWindow(QMainWindow):
     def update_selected_info(self):
         row = self.selected_choice()
         if row is None:
-            self.supplier_info.setText(" ")
             self.add_button.setEnabled(False)
             self.qty_spin.setEnabled(False)
             return
-        self.supplier_info.setText(
-            f"{fmt_qty(row['expected'])} / {row['counted']} / {fmt_qty(row['remaining'])}")
         self.add_button.setEnabled(True)
         self.qty_spin.setEnabled(not self.auto_insert_checkbox.isChecked())
 
