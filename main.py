@@ -13,12 +13,12 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStringListModel, QTimer, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter,
+    QCompleter, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter,
     QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
@@ -116,6 +116,17 @@ def slugify_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
     cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
     return cleaned or f"inventura_{stamp()}"
+
+
+import unicodedata
+
+
+def _fold_text(value: str | None) -> str:
+    s = " ".join(str(value or "").strip().lower().split())
+    if not s:
+        return ""
+    norm = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
 
 
 def ean_text(value):
@@ -671,6 +682,63 @@ class Store:
         """, (int(supplier_id),)).fetchone()
         return int(row["remaining_products"]), int(row["remaining_pieces"])
 
+    def distinct_titles(self, limit: int | None = None) -> list[str]:
+        if limit is None:
+            rows = self.db.execute("""
+            SELECT DISTINCT TRIM(title) AS title
+            FROM stock
+            WHERE TRIM(COALESCE(title, '')) != ''
+            ORDER BY title COLLATE NOCASE
+            """).fetchall()
+        else:
+            rows = self.db.execute("""
+            SELECT DISTINCT TRIM(title) AS title
+            FROM stock
+            WHERE TRIM(COALESCE(title, '')) != ''
+            ORDER BY title COLLATE NOCASE
+            LIMIT ?
+            """, (int(limit),)).fetchall()
+        return [str(r["title"]) for r in rows]
+
+    def distinct_title_entries(self, limit: int | None = None) -> list[tuple[str, str]]:
+        sql = """
+        SELECT DISTINCT TRIM(title) AS title, ean
+        FROM stock
+        WHERE TRIM(COALESCE(title, '')) != ''
+        ORDER BY title COLLATE NOCASE, ean
+        """
+        if limit is None:
+            rows = self.db.execute(sql).fetchall()
+        else:
+            rows = self.db.execute(sql + " LIMIT ?", (int(limit),)).fetchall()
+        return [(str(r["title"]), str(r["ean"])) for r in rows]
+
+    def search_by_title(self, query: str) -> list[sqlite3.Row]:
+        cleaned = " ".join(str(query or "").strip().split())
+        if not cleaned:
+            return []
+        pattern = f"%{cleaned.lower()}%"
+        return self.db.execute("""
+        SELECT t.ean,
+               t.supplier_id,
+               s.name AS supplier,
+               COALESCE(t.title, '') AS title,
+               t.price,
+               COALESCE(t.expected, 0) AS expected,
+               COALESCE(t.counted, 0) AS counted,
+               COALESCE(t.expected, 0) - COALESCE(t.counted, 0) AS remaining
+        FROM stock t
+        JOIN suppliers s ON s.id = t.supplier_id
+        WHERE TRIM(COALESCE(t.title, '')) != ''
+          AND LOWER(t.title) LIKE ?
+        ORDER BY
+            CASE WHEN LOWER(TRIM(t.title)) = ? THEN 0 ELSE 1 END,
+            t.title COLLATE NOCASE,
+            remaining DESC,
+            s.name COLLATE NOCASE,
+            t.ean
+        """, (pattern, cleaned.lower())).fetchall()
+
     def backup_db(self, keep: int = MAX_DB_BACKUPS, backup_dir: Path | str | None = None) -> Path:
         base_dir = Path(backup_dir).expanduser().resolve() if backup_dir is not None else get_backup_dir()
         db_dir = base_dir / "db"
@@ -742,6 +810,7 @@ class GroupedStockModel(QAbstractTableModel):
         self.editable = False
         # Každá položka je (supplier_id, ean, title, price, supplier, counted, expected)
         self._rows: list[tuple[int, str, str, float | None, str, int, int]] = []
+        self._search_blobs: list[str] = []
 
     def set_editable(self, enabled: bool):
         self.editable = bool(enabled)
@@ -757,6 +826,8 @@ class GroupedStockModel(QAbstractTableModel):
             return None
         _, ean, title, price, supplier, counted, expected = self._rows[index.row()]
         col = index.column()
+        if role == Qt.ItemDataRole.UserRole + 10:
+            return self._search_blobs[index.row()]
         if role == Qt.ItemDataRole.UserRole:
             if col == 0:
                 return ean.lower()
@@ -812,6 +883,11 @@ class GroupedStockModel(QAbstractTableModel):
             return self.HEADERS[section]
         return None
 
+    @staticmethod
+    def _make_search_blob(ean: str, title: str, price: float | None, supplier: str, counted: int, expected: int) -> str:
+        p_txt = "" if price is None else fmt_price(price)
+        return _fold_text(f"{ean} {title} {p_txt} {supplier} {counted} {expected}")
+
     def reload(self, db_rows):
         self.beginResetModel()
         self._rows = [
@@ -825,6 +901,10 @@ class GroupedStockModel(QAbstractTableModel):
                 qty_value(r["expected"]),
             )
             for r in db_rows
+        ]
+        self._search_blobs = [
+            self._make_search_blob(row[1], row[2], row[3], row[4], row[5], row[6])
+            for row in self._rows
         ]
         self.endResetModel()
 
@@ -852,8 +932,10 @@ class GroupedStockModel(QAbstractTableModel):
             int(db_row["counted"]),
             qty_value(db_row["expected"]),
         )
+        blob = self._make_search_blob(entry[1], entry[2], entry[3], entry[4], entry[5], entry[6])
         if idx >= 0:
             self._rows[idx] = entry
+            self._search_blobs[idx] = blob
             left = self.index(idx, 0)
             right = self.index(idx, self.columnCount() - 1)
             self.dataChanged.emit(left, right, [Qt.ItemDataRole.DisplayRole])
@@ -869,6 +951,7 @@ class GroupedStockModel(QAbstractTableModel):
             pos += 1
         self.beginInsertRows(QModelIndex(), pos, pos)
         self._rows.insert(pos, entry)
+        self._search_blobs.insert(pos, blob)
         self.endInsertRows()
         return pos
 
@@ -940,6 +1023,57 @@ class SupplierChoiceDialog(QDialog):
         row = self.table.currentRow()
         if 0 <= row < len(self.matches):
             self.selected_supplier_id = self.matches[row]["supplier_id"]
+        super().accept()
+
+
+class TitleChoiceDialog(QDialog):
+    def __init__(self, query: str, matches, parent=None):
+        super().__init__(parent)
+        self.matches = list(matches)
+        self.selected_match = None
+        self.setWindowTitle(f"Výběr knihy — {query}")
+        self.resize(760, 320)
+
+        label = QLabel(f"Nalezeno více shod pro <b>{query}</b>. Vyber položku:")
+        label.setWordWrap(True)
+
+        self.table = QTableWidget(len(self.matches), 6)
+        self.table.setHorizontalHeaderLabels(
+            ["Název", "EAN", "Dodavatel", "Napočítáno", "Evidováno", "Zbývá"]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3, 4, 5):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+
+        for i, row in enumerate(self.matches):
+            self.table.setItem(i, 0, QTableWidgetItem(str(row["title"] or "")))
+            self.table.setItem(i, 1, QTableWidgetItem(str(row["ean"])))
+            self.table.setItem(i, 2, QTableWidgetItem(str(row["supplier"])))
+            self.table.setItem(i, 3, QTableWidgetItem(str(row["counted"])))
+            self.table.setItem(i, 4, QTableWidgetItem(fmt_qty(row["expected"])))
+            self.table.setItem(i, 5, QTableWidgetItem(fmt_qty(row["remaining"])))
+
+        if self.matches:
+            self.table.selectRow(0)
+        self.table.doubleClicked.connect(self.accept)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(label)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(buttons)
+        self.table.setFocus()
+
+    def accept(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.matches):
+            self.selected_match = self.matches[row]
         super().accept()
 
 
@@ -1243,6 +1377,35 @@ class SupplierManager(QDialog):
             self.refresh()
 
 
+class FastStockProxyModel(QSortFilterProxyModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._tokens: list[str] = []
+
+    def set_filter_query(self, text: str):
+        folded = _fold_text(text)
+        tokens = folded.split() if folded else []
+        if tokens == self._tokens:
+            return
+        if hasattr(self, "beginFilterChange"):
+            self.beginFilterChange()
+            self._tokens = tokens
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._tokens = tokens
+            self.invalidateRowsFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self._tokens:
+            return True
+        model = self.sourceModel()
+        if model is None:
+            return True
+        idx = model.index(source_row, 0, source_parent)
+        blob = model.data(idx, Qt.ItemDataRole.UserRole + 10) or ""
+        return all(tok in blob for tok in self._tokens)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1262,11 +1425,27 @@ class MainWindow(QMainWindow):
         self.changes_since_backup = 0
         self.resize(1200, 700)
 
+        self.search_mode_combo = QComboBox()
+        self.search_mode_combo.addItem("EAN", "ean")
+        self.search_mode_combo.addItem("Název", "title")
+        self.search_mode_combo.setMinimumHeight(42)
+        self.search_mode_combo.currentIndexChanged.connect(self.on_search_mode_changed)
+
         self.scan = QLineEdit()
         self.scan.setPlaceholderText("Naskenuj EAN a čtečka odešle Enter…")
         self.scan.setMinimumHeight(42)
         self.scan.textChanged.connect(self.on_scan_text_changed)
         self.scan.returnPressed.connect(self.on_scan)
+
+        self._all_titles: list[tuple[str, str]] = []
+        self._completer_model = QStringListModel(self)
+        self.title_completer = QCompleter(self._completer_model, self)
+        self.title_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.title_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.title_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.title_completer.activated[str].connect(self._on_completer_activated)
+        self.title_completer.popup().installEventFilter(self)
+        self.scan.installEventFilter(self)
 
         self.supplier_combo = QComboBox()
         self.supplier_combo.currentIndexChanged.connect(self.update_selected_info)
@@ -1298,7 +1477,7 @@ class MainWindow(QMainWindow):
         add_row.addWidget(self.auto_insert_checkbox)
 
         top = QHBoxLayout()
-        top.addWidget(QLabel("EAN:"))
+        top.addWidget(self.search_mode_combo)
         top.addWidget(self.scan, 1)
 
         selection = QFormLayout()
@@ -1317,12 +1496,14 @@ class MainWindow(QMainWindow):
         history_bar.addWidget(self.stats_label)
 
         self.stock_model = GroupedStockModel(self)
-        self.stock_proxy = QSortFilterProxyModel(self)
+        self.stock_proxy = FastStockProxyModel(self)
         self.stock_proxy.setSourceModel(self.stock_model)
-        self.stock_proxy.setFilterKeyColumn(-1)
-        self.stock_proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.stock_proxy.setSortRole(Qt.ItemDataRole.UserRole)
         self.stock_proxy.setDynamicSortFilter(True)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(130)
+        self._filter_timer.timeout.connect(self._apply_filter_now)
         self.filter_input.textChanged.connect(self.on_filter_changed)
 
         self.history = QTableView()
@@ -1357,6 +1538,7 @@ class MainWindow(QMainWindow):
         self.log_list = QListWidget()
         self.log_list.setMinimumWidth(260)
         self.log_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.log_list.itemClicked.connect(self.on_log_item_clicked)
 
         log_panel = QWidget()
         log_layout = QVBoxLayout(log_panel)
@@ -1411,6 +1593,10 @@ class MainWindow(QMainWindow):
         quit_action = menu.addAction("Ukončit")
         quit_action.triggered.connect(self.close)
 
+        self.pace_label = QLabel("Tempo: —")
+        self.pace_label.setContentsMargins(8, 0, 4, 0)
+        self.statusBar().addPermanentWidget(self.pace_label)
+
         self._update_window_title_and_status()
         self.refresh_history()
         self._focus_scan_input()
@@ -1432,7 +1618,60 @@ class MainWindow(QMainWindow):
     def _focus_scan_input(self):
         self.scan.setFocus(Qt.FocusReason.TabFocusReason)
 
-    def _update_stats_and_undo(self):
+    def _compute_pace_text(self, idle_gap_sec: float = 60.0) -> tuple[str, str]:
+        rows = self.store.db.execute(
+            "SELECT delta, scanned_at FROM scans ORDER BY id DESC LIMIT 120"
+        ).fetchall()
+        if len(rows) < 2:
+            return "Tempo: —", "Čisté tempo (bez pauz > 60 s) / celkové tempo"
+        parsed = []
+        for r in rows:
+            try:
+                dt = datetime.fromisoformat(str(r["scanned_at"]))
+                delta = max(0, int(r["delta"] or 0))
+                parsed.append((dt, delta))
+            except Exception:
+                continue
+        if len(parsed) < 2:
+            return "Tempo: —", "Čisté tempo (bez pauz > 60 s) / celkové tempo"
+
+        # 1) Čisté (aktivní) tempo: pauzy delší než idle_gap_sec se do času nepočítají
+        active_pieces = parsed[0][1]
+        active_sec = 0.0
+        for i in range(len(parsed) - 1):
+            gap = (parsed[i][0] - parsed[i + 1][0]).total_seconds()
+            if gap <= idle_gap_sec:
+                active_sec += max(0.0, gap)
+                active_pieces += parsed[i + 1][1]
+            else:
+                break
+
+        if active_sec <= 1.0:
+            active_str = "turbo"
+        else:
+            active_str = f"{(active_pieces / active_sec) * 60.0:.1f}"
+
+        # 2) Celkové tempo z okna posledních 10 minut
+        newest_dt = parsed[0][0]
+        win10 = [(dt, d) for dt, d in parsed if (newest_dt - dt).total_seconds() <= 600]
+        if len(win10) >= 2:
+            span10 = (win10[0][0] - win10[-1][0]).total_seconds()
+            if span10 > 1.0:
+                total_rate = (sum(d for _, d in win10) / span10) * 60.0
+                overall_str = f"{total_rate:.1f}"
+            else:
+                overall_str = "turbo"
+        else:
+            overall_str = "—"
+
+        text = f"Tempo: {active_str} / {overall_str} ks/min"
+        tooltip = (
+            f"Aktivní tempo (bez pauz > {int(idle_gap_sec)} s): {active_str} ks/min\n"
+            f"Celkové tempo (posledních 10 min): {overall_str} ks/min"
+        )
+        return text, tooltip
+
+    def _update_stats_and_undo(self, refresh_log: bool = True):
         (
             total_pieces,
             expected_pieces,
@@ -1441,6 +1680,27 @@ class MainWindow(QMainWindow):
             expected_eans,
             undo_count,
         ) = self.store.scan_stats()
+        self._cached_grouped_rows = grouped_rows
+        self._cached_unique_eans = unique_eans
+        self._cached_expected_eans = expected_eans
+        self._cached_total_pieces = total_pieces
+        self._cached_expected_pieces = expected_pieces
+        self._update_filter_stats_label()
+        if hasattr(self, "pace_label"):
+            pace_text, pace_tip = self._compute_pace_text(idle_gap_sec=60.0)
+            self.pace_label.setText(pace_text)
+            self.pace_label.setToolTip(pace_tip)
+        self.undo_action.setEnabled(undo_count > 0)
+        self.redo_action.setEnabled(self.store.can_redo())
+        if refresh_log:
+            self._refresh_log()
+
+    def _update_filter_stats_label(self):
+        grouped_rows = getattr(self, "_cached_grouped_rows", self.stock_model.rowCount())
+        unique_eans = getattr(self, "_cached_unique_eans", 0)
+        expected_eans = getattr(self, "_cached_expected_eans", 0)
+        total_pieces = getattr(self, "_cached_total_pieces", 0)
+        expected_pieces = getattr(self, "_cached_expected_pieces", 0)
         visible = self.stock_proxy.rowCount()
         if self.filter_input.text().strip():
             self.stats_label.setText(
@@ -1450,9 +1710,6 @@ class MainWindow(QMainWindow):
             self.stats_label.setText(
                 f"Řádků: {grouped_rows} | Produktů: {unique_eans} / {expected_eans} | Kusů: {total_pieces} / {expected_pieces}"
             )
-        self.undo_action.setEnabled(undo_count > 0)
-        self.redo_action.setEnabled(self.store.can_redo())
-        self._refresh_log()
 
     def _play_not_found_sound(self):
         if sys.platform.startswith("win"):
@@ -1497,7 +1754,18 @@ class MainWindow(QMainWindow):
             if len(title) > 36:
                 title = title[:35].rstrip() + "…"
             suffix = f" — {title}" if title else ""
-            item = self.log_list.addItem(f"[{time_part}] {ean} ({delta:+d} ks) — {supplier}{suffix}")
+            item = QListWidgetItem(f"[{time_part}] {ean} ({delta:+d} ks) — {supplier}{suffix}")
+            item.setData(Qt.ItemDataRole.UserRole, (int(row["supplier_id"]), ean))
+            self.log_list.addItem(item)
+
+    def on_log_item_clicked(self, item):
+        if item is None:
+            return
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if not payload:
+            return
+        supplier_id, ean = payload
+        self._scroll_to_item(int(supplier_id), str(ean))
 
     def _scroll_to_item(self, supplier_id: int, ean: str):
         src_row = self.stock_model.find_row(supplier_id, ean)
@@ -1510,8 +1778,13 @@ class MainWindow(QMainWindow):
             self.history.scrollTo(proxy_index, QTableView.ScrollHint.PositionAtCenter)
 
     def on_filter_changed(self, text):
-        self.stock_proxy.setFilterFixedString(text)
-        self._update_stats_and_undo()
+        self._pending_filter_text = text
+        self._filter_timer.start()
+
+    def _apply_filter_now(self):
+        text = getattr(self, "_pending_filter_text", self.filter_input.text())
+        self.stock_proxy.set_filter_query(text)
+        self._update_filter_stats_label()
 
     def on_editable_toggled(self, checked: bool):
         self.stock_model.set_editable(checked)
@@ -1789,7 +2062,134 @@ class MainWindow(QMainWindow):
         if self.current_ean:
             self.show_ean(self.current_ean, ask_if_multiple=False)
 
+    def is_title_search_mode(self) -> bool:
+        return self.search_mode_combo.currentData() == "title"
+
+    def _refresh_title_completer(self):
+        self._all_titles = self.store.distinct_title_entries(limit=None) if hasattr(self, "store") else []
+        self._update_title_completer_matches(self.scan.text() if hasattr(self, "scan") else "")
+
+    def _format_completer_item(self, title: str, ean: str) -> str:
+        return f"{title} — {ean}" if ean else title
+
+    def _strip_ean_from_completer_text(self, text: str) -> str:
+        raw = str(text or "").strip()
+        if " — " in raw:
+            left, right = raw.rsplit(" — ", 1)
+            if re.fullmatch(r"[0-9A-Za-z-]+", right.strip()):
+                return left.strip()
+        return raw
+
+    def _update_title_completer_matches(self, query: str):
+        if not hasattr(self, "_completer_model"):
+            return
+        entries = self._all_titles
+        if not entries:
+            self._completer_model.setStringList([])
+            return
+        folded_q = _fold_text(query)
+        if not folded_q:
+            self._completer_model.setStringList([self._format_completer_item(t, e) for t, e in entries[:200]])
+            return
+        tokens = folded_q.split()
+        exact_prefix = []
+        contains_all = []
+        for t, e in entries:
+            ft = _fold_text(f"{t} {e}")
+            label = self._format_completer_item(t, e)
+            if _fold_text(t).startswith(folded_q) or e.lower().startswith(folded_q):
+                exact_prefix.append(label)
+            elif all(tok in ft for tok in tokens):
+                contains_all.append(label)
+        matched = exact_prefix + contains_all
+        if matched:
+            self._completer_model.setStringList(matched[:300])
+        else:
+            # Fallback: když už nic přesně nesedí, načti zbytek katalogu, ať má uživatel z čeho vybrat
+            self._completer_model.setStringList([self._format_completer_item(t, e) for t, e in entries[:300]])
+
+    def on_search_mode_changed(self, _index: int):
+        is_title = self.is_title_search_mode()
+        self.scan.clear()
+        self.current_ean = ""
+        self.supplier_combo.blockSignals(True)
+        self.supplier_combo.clear()
+        self.supplier_combo.blockSignals(False)
+        self.supplier_info.setText(" ")
+        self.add_button.setEnabled(False)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        if is_title:
+            self._refresh_title_completer()
+            self.scan.setCompleter(None)
+            self.title_completer.setWidget(self.scan)
+            self.scan.setPlaceholderText("Napiš část názvu knihy a stiskni Enter…")
+        else:
+            self.scan.setCompleter(None)
+            if hasattr(self, "title_completer"):
+                self.title_completer.popup().hide()
+            self.scan.setPlaceholderText("Naskenuj EAN a čtečka odešle Enter…")
+        self._focus_scan_input()
+
+    def eventFilter(self, obj, event):
+        if self.is_title_search_mode() and event.type() == event.Type.KeyPress:
+            popup = self.title_completer.popup()
+            if obj is self.scan and popup.isVisible():
+                key = event.key()
+                if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+                    popup.setFocus()
+                    QApplication.sendEvent(popup, event)
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    popup.hide()
+                    return True
+            if obj is popup:
+                key = event.key()
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    idx = popup.currentIndex()
+                    raw = str(idx.data(Qt.ItemDataRole.DisplayRole) or "") if idx.isValid() else ""
+                    popup.hide()
+                    self.scan.setFocus()
+                    if raw:
+                        self.scan.setText(raw)
+                    self.on_scan()
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    popup.hide()
+                    self.scan.setFocus()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _on_completer_activated(self, value):
+        if isinstance(value, QModelIndex):
+            text = str(value.data(Qt.ItemDataRole.DisplayRole) or "")
+        else:
+            text = str(value or "")
+        if not text:
+            return
+        self.scan.setText(text)
+        self.scan.setFocus()
+
     def on_scan_text_changed(self, text: str):
+        if self.is_title_search_mode():
+            self._update_title_completer_matches(text)
+            cleaned = text.strip()
+            if cleaned:
+                self.title_completer.complete()
+            if not cleaned:
+                if hasattr(self, "title_completer"):
+                    self.title_completer.popup().hide()
+                self.current_ean = ""
+                self.supplier_combo.blockSignals(True)
+                self.supplier_combo.clear()
+                self.supplier_combo.blockSignals(False)
+                self.supplier_info.setText(" ")
+                self.add_button.setEnabled(False)
+                self.qty_spin.setEnabled(False)
+                self.qty_spin.setValue(1)
+                self._sync_add_button_text(1)
+            return
         ean = ean_text(text)
         if not ean or ean != self.current_ean:
             self.current_ean = ""
@@ -1802,7 +2202,89 @@ class MainWindow(QMainWindow):
             self.qty_spin.setValue(1)
             self._sync_add_button_text(1)
 
+    def _handle_title_search(self, query: str):
+        clean_query = self._strip_ean_from_completer_text(query)
+        explicit_ean = ""
+        if " — " in query:
+            _, right = query.rsplit(" — ", 1)
+            if re.fullmatch(r"[0-9A-Za-z-]+", right.strip()):
+                explicit_ean = right.strip()
+
+        if explicit_ean:
+            matches = self.store.db.execute("""
+            SELECT t.ean,
+                   t.supplier_id,
+                   s.name AS supplier,
+                   COALESCE(t.title, '') AS title,
+                   t.price,
+                   COALESCE(t.expected, 0) AS expected,
+                   COALESCE(t.counted, 0) AS counted,
+                   COALESCE(t.expected, 0) - COALESCE(t.counted, 0) AS remaining
+            FROM stock t
+            JOIN suppliers s ON s.id = t.supplier_id
+            WHERE t.ean = ?
+            ORDER BY remaining DESC, s.name COLLATE NOCASE
+            """, (explicit_ean,)).fetchall()
+        else:
+            matches = self.store.search_by_title(clean_query)
+            if not matches:
+                folded_q = _fold_text(clean_query)
+                tokens = folded_q.split()
+                if tokens:
+                    all_rows = self.store.db.execute("""
+                    SELECT t.ean,
+                           t.supplier_id,
+                           s.name AS supplier,
+                           COALESCE(t.title, '') AS title,
+                           t.price,
+                           COALESCE(t.expected, 0) AS expected,
+                           COALESCE(t.counted, 0) AS counted,
+                           COALESCE(t.expected, 0) - COALESCE(t.counted, 0) AS remaining
+                    FROM stock t
+                    JOIN suppliers s ON s.id = t.supplier_id
+                    WHERE TRIM(COALESCE(t.title, '')) != ''
+                    """).fetchall()
+                    matches = [
+                        r for r in all_rows
+                        if all(tok in _fold_text(f"{r['title']} {r['ean']}") for tok in tokens)
+                    ]
+        if not matches:
+            self._play_not_found_sound()
+            self.statusBar().showMessage(f"Podle názvu „{clean_query}“ nebyla nalezena žádná kniha.", 4000)
+            self._focus_scan_input()
+            return
+
+        dlg = TitleChoiceDialog(clean_query, matches, self)
+        if not dlg.exec() or dlg.selected_match is None:
+            self._focus_scan_input()
+            return
+        chosen = dlg.selected_match
+
+        ean = str(chosen["ean"])
+        sid = int(chosen["supplier_id"])
+        self.last_supplier_by_ean[ean] = sid
+        self.scan.clear()
+        self.current_ean = ean
+        self._refresh_supplier_combo(ean, preferred_sid=sid)
+        self._scroll_to_item(sid, ean)
+        if self.auto_insert_checkbox.isChecked():
+            self._insert_ean_for_supplier(ean, sid, 1, skip_over_warning=True)
+        else:
+            self._focus_qty_spin()
+
     def on_scan(self):
+        if self.is_title_search_mode():
+            query = self.scan.text().strip()
+            if not query:
+                self._focus_scan_input()
+                return
+            if not self.store.suppliers():
+                QMessageBox.warning(self, "Chybí dodavatelé",
+                                    "Nejprve přidej alespoň jednoho dodavatele v menu Soubor → Dodavatelé.")
+                self._focus_scan_input()
+                return
+            self._handle_title_search(query)
+            return
         ean = ean_text(self.scan.text())
         if not ean:
             self._focus_scan_input()
@@ -2015,6 +2497,7 @@ class MainWindow(QMainWindow):
 
     def refresh_history(self):
         self.stock_model.reload(self.store.grouped_stock())
+        self._refresh_title_completer()
         self._update_stats_and_undo()
 
     def choose_backup_dir(self):
