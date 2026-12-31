@@ -1562,7 +1562,6 @@ class MainWindow(QMainWindow):
         content_splitter.addWidget(log_panel)
         content_splitter.setStretchFactor(0, 3)
         content_splitter.setStretchFactor(1, 1)
-        content_splitter.setSizes([820, 360])
 
         layout.addLayout(history_bar)
         layout.addWidget(content_splitter, 1)
@@ -2026,6 +2025,10 @@ class MainWindow(QMainWindow):
         if not existing:
             empty_action = self.recent_menu.addAction("(Prázdné)")
             empty_action.setEnabled(False)
+            self.recent_menu.addSeparator()
+            clear_action = self.recent_menu.addAction("Vymazat seznam")
+            clear_action.setEnabled(self.store is not None)
+            clear_action.triggered.connect(self._clear_recent_files)
             return
         for raw in existing:
             path = Path(raw)
@@ -2042,8 +2045,10 @@ class MainWindow(QMainWindow):
     def _clear_recent_files(self):
         if RECENT_FILES_FILE.exists():
             RECENT_FILES_FILE.unlink()
-        save_recent_file(self.store.db_path)
+        if self.store is not None:
+            save_recent_file(self.store.db_path)
         self._rebuild_recent_menu()
+        self._rebuild_welcome_buttons()
 
     def _activate_db_path(self, path: Path | str, status_message: str):
         target = Path(path).expanduser().resolve()
