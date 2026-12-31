@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QCompleter, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter,
-    QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QStackedWidget, QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QWidget,
 )
 
@@ -65,6 +65,22 @@ def set_backup_dir(path: Path | str) -> Path:
     cfg["backup_dir"] = str(resolved)
     save_config(cfg)
     return resolved
+
+
+def get_last_open_db() -> Path | None:
+    raw = load_config().get("last_open_db")
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw).expanduser().resolve()
+    return None
+
+
+def set_last_open_db(path: Path | str | None) -> None:
+    cfg = load_config()
+    if path is None:
+        cfg.pop("last_open_db", None)
+    else:
+        cfg["last_open_db"] = str(Path(path).expanduser().resolve())
+    save_config(cfg)
 
 
 
@@ -355,13 +371,20 @@ class Store:
         return cleaned
 
     def switch_db(self, db_path: Path | str, title: str | None = None):
-        self.db.close()
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.db_path)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA foreign_keys=ON")
+        target = Path(db_path).expanduser().resolve()
+        try:
+            self.db.close()
+        except Exception:
+            pass
         self._redo_stack.clear()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(target)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        # Ověření, že jde o platný SQLite soubor
+        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+        self.db = conn
+        self.db_path = target
         self._init_schema()
         if title is not None:
             self.set_title(title)
@@ -1409,17 +1432,7 @@ class FastStockProxyModel(QSortFilterProxyModel):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        initial_db, missing_db = self._pick_initial_db_path()
-        self.store = Store(initial_db)
-        if missing_db is not None:
-            remove_recent_file(missing_db)
-            QMessageBox.warning(
-                self,
-                "Databáze nenalezena",
-                f"Původní databáze inventury neexistuje:\n{missing_db}\n\n"
-                f"Byla otevřena nová prázdná databáze:\n{self.store.db_path}",
-            )
-        save_recent_file(self.store.db_path)
+        self.store: Store | None = None
         self.current_ean = ""
         self.last_supplier_by_ean = {}
         self.changes_since_backup = 0
@@ -1555,31 +1568,36 @@ class MainWindow(QMainWindow):
         layout.addLayout(history_bar)
         layout.addWidget(content_splitter, 1)
         layout.addLayout(bottom_bar)
-        self.setCentralWidget(central)
+
+        self.welcome_widget = self._build_welcome_widget()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.welcome_widget)
+        self.stack.addWidget(central)
+        self.setCentralWidget(self.stack)
 
         menu = self.menuBar().addMenu("Soubor")
         new_inv_action = menu.addAction("Nová inventura…")
         new_inv_action.triggered.connect(self.new_inventory)
-        rename_inv_action = menu.addAction("Přejmenovat inventuru…")
-        rename_inv_action.triggered.connect(self.rename_inventory)
-        save_inv_action = menu.addAction("Uložit inventuru jako…")
-        save_inv_action.triggered.connect(self.save_inventory_as)
+        self.rename_inv_action = menu.addAction("Přejmenovat inventuru…")
+        self.rename_inv_action.triggered.connect(self.rename_inventory)
+        self.save_inv_action = menu.addAction("Uložit inventuru jako…")
+        self.save_inv_action.triggered.connect(self.save_inventory_as)
         open_inv_action = menu.addAction("Otevřít inventuru…")
         open_inv_action.triggered.connect(self.open_inventory)
         self.recent_menu = menu.addMenu("Recent files")
         self._rebuild_recent_menu()
-        delete_all_action = menu.addAction("Smazat aktuální inventuru…")
-        delete_all_action.triggered.connect(self.delete_all_inventory)
+        self.delete_all_action = menu.addAction("Smazat aktuální inventuru…")
+        self.delete_all_action.triggered.connect(self.delete_all_inventory)
         menu.addSeparator()
-        suppliers_action = menu.addAction("Dodavatelé…")
-        suppliers_action.triggered.connect(self.manage_suppliers)
-        export_menu = menu.addMenu("Exportovat XLSX")
-        export_single_action = export_menu.addAction("Jeden soubor (více listů)…")
+        self.suppliers_action = menu.addAction("Dodavatelé…")
+        self.suppliers_action.triggered.connect(self.manage_suppliers)
+        self.export_menu = menu.addMenu("Exportovat XLSX")
+        export_single_action = self.export_menu.addAction("Jeden soubor (více listů)…")
         export_single_action.triggered.connect(self.export_xlsx_single)
-        export_folder_action = export_menu.addAction("Samostatné soubory do složky…")
+        export_folder_action = self.export_menu.addAction("Samostatné soubory do složky…")
         export_folder_action.triggered.connect(self.export_xlsx_folder)
-        backup_action = menu.addAction("Vytvořit zálohu nyní")
-        backup_action.triggered.connect(self.make_backup)
+        self.backup_action = menu.addAction("Vytvořit zálohu nyní")
+        self.backup_action.triggered.connect(self.make_backup)
         backup_dir_action = menu.addAction("Složka pro zálohy…")
         backup_dir_action.triggered.connect(self.choose_backup_dir)
         menu.addSeparator()
@@ -1597,11 +1615,122 @@ class MainWindow(QMainWindow):
         self.pace_label.setContentsMargins(8, 0, 4, 0)
         self.statusBar().addPermanentWidget(self.pace_label)
 
-        self._update_window_title_and_status()
-        self.refresh_history()
-        self._focus_scan_input()
+        last_db = get_last_open_db()
+        if last_db is not None and last_db.is_file():
+            self._activate_db_path(last_db, "Inventura načtena")
+        else:
+            if last_db is not None:
+                set_last_open_db(None)
+            self._sync_db_state()
+
+    def _build_welcome_widget(self) -> QWidget:
+        wrapper = QWidget()
+        outer = QVBoxLayout(wrapper)
+        outer.addStretch(1)
+
+        panel = QWidget()
+        panel.setMaximumWidth(460)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setSpacing(8)
+
+        heading = QLabel("Inventura")
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        heading.setStyleSheet("font-size: 22px; font-weight: 600; margin-bottom: 8px;")
+        panel_layout.addWidget(heading)
+
+        self.welcome_buttons_layout = QVBoxLayout()
+        self.welcome_buttons_layout.setSpacing(8)
+        panel_layout.addLayout(self.welcome_buttons_layout)
+
+        row_h = QHBoxLayout()
+        row_h.addStretch(1)
+        row_h.addWidget(panel)
+        row_h.addStretch(1)
+        outer.addLayout(row_h)
+        outer.addStretch(1)
+
+        self._rebuild_welcome_buttons()
+        return wrapper
+
+    def _rebuild_welcome_buttons(self):
+        if not hasattr(self, "welcome_buttons_layout"):
+            return
+        while self.welcome_buttons_layout.count():
+            item = self.welcome_buttons_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        btn_style = (
+            "QPushButton { text-align: left; padding: 12px 16px; font-size: 14px; "
+            "border: 1px solid #555; border-radius: 6px; }"
+            "QPushButton:hover { background-color: rgba(128, 128, 128, 0.15); }"
+        )
+
+        new_btn = QPushButton("+  Nová inventura")
+        new_btn.setStyleSheet(btn_style)
+        new_btn.clicked.connect(self.new_inventory)
+        self.welcome_buttons_layout.addWidget(new_btn)
+
+        recent = [p for p in load_recent_files() if Path(p).is_file()][:5]
+        for raw in recent:
+            p = Path(raw)
+            btn = QPushButton(f"{p.name}  —  {p.parent}")
+            btn.setToolTip(str(p))
+            btn.setStyleSheet(btn_style)
+            btn.clicked.connect(lambda _checked=False, path=raw: self.open_recent_file(path))
+            self.welcome_buttons_layout.addWidget(btn)
+
+    def _enter_empty_state(self, message: str | None = None):
+        if self.store is not None:
+            try:
+                self.store.close()
+            except Exception:
+                pass
+            self.store = None
+        set_last_open_db(None)
+        self.current_ean = ""
+        self.last_supplier_by_ean.clear()
+        self.changes_since_backup = 0
+        self.stock_model.reload([])
+        self._all_titles = []
+        self._completer_model.setStringList([])
+        self.log_list.clear()
+        self.supplier_combo.blockSignals(True)
+        self.supplier_combo.clear()
+        self.supplier_combo.blockSignals(False)
+        self.supplier_info.setText(" ")
+        self.add_button.setEnabled(False)
+        self.qty_spin.setEnabled(False)
+        self.qty_spin.setValue(1)
+        self._sync_add_button_text(1)
+        self._rebuild_recent_menu()
+        self._rebuild_welcome_buttons()
+        self._sync_db_state(message)
+
+    def _sync_db_state(self, message: str | None = None):
+        has_db = self.store is not None
+        self.rename_inv_action.setEnabled(has_db)
+        self.save_inv_action.setEnabled(has_db)
+        self.delete_all_action.setEnabled(has_db)
+        self.suppliers_action.setEnabled(has_db)
+        self.export_menu.setEnabled(has_db)
+        self.backup_action.setEnabled(has_db)
+        self.undo_action.setEnabled(False)
+        self.redo_action.setEnabled(False)
+        if hasattr(self, "stack"):
+            self.stack.setCurrentIndex(1 if has_db else 0)
+        self._update_window_title_and_status(message)
+        if has_db:
+            self.refresh_history()
+            self._focus_scan_input()
 
     def _update_window_title_and_status(self, message: str | None = None):
+        if self.store is None:
+            self.setWindowTitle("Inventura")
+            msg = message or "Vyber nebo založ inventuru."
+            self.statusBar().showMessage(msg)
+            return
         title = self.store.title()
         self.setWindowTitle(f"Inventura: {title}")
         status = f"{title} ({self.store.db_path})"
@@ -1896,7 +2025,7 @@ class MainWindow(QMainWindow):
                 json.dumps(existing, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        current = str(self.store.db_path.resolve()) if hasattr(self, "store") else ""
+        current = str(self.store.db_path.resolve()) if getattr(self, "store", None) is not None else ""
         if not existing:
             empty_action = self.recent_menu.addAction("(Prázdné)")
             empty_action.setEnabled(False)
@@ -1921,8 +2050,18 @@ class MainWindow(QMainWindow):
 
     def _activate_db_path(self, path: Path | str, status_message: str):
         target = Path(path).expanduser().resolve()
-        self.store.switch_db(target)
+        try:
+            if self.store is None:
+                self.store = Store(target)
+            else:
+                self.store.switch_db(target)
+        except Exception as exc:
+            remove_recent_file(target)
+            QMessageBox.warning(self, "Chyba otevření databáze", f"Nepodařilo se otevřít inventuru:\n{target}\n\n{exc}")
+            self._enter_empty_state("Otevření databáze selhalo.")
+            return
         save_recent_file(target)
+        set_last_open_db(target)
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
@@ -1932,10 +2071,9 @@ class MainWindow(QMainWindow):
         self.qty_spin.setValue(1)
         self._sync_add_button_text(1)
         self.changes_since_backup = 0
-        self.refresh_history()
         self._rebuild_recent_menu()
-        self._update_window_title_and_status(status_message)
-        self._focus_scan_input()
+        self._rebuild_welcome_buttons()
+        self._sync_db_state(status_message)
 
     def open_recent_file(self, raw_path: str):
         target = Path(raw_path).expanduser().resolve()
@@ -1943,10 +2081,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Soubor nenalezen", f"Soubor neexistuje:\n{target}")
             self._rebuild_recent_menu()
             return
-        if target == self.store.db_path.resolve():
+        if self.store is not None and target == self.store.db_path.resolve():
             self._focus_scan_input()
             return
-        self.make_backup(silent=True)
+        if self.store is not None:
+            self.make_backup(silent=True)
         self._activate_db_path(target, "Inventura otevřena")
 
     def save_inventory_as(self):
@@ -1958,19 +2097,31 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith((".sqlite3", ".db")):
             path += ".sqlite3"
-        target = Path(path)
+        if self.store is None:
+            return
+        target = Path(path).expanduser().resolve()
         title, ok = QInputDialog.getText(
             self, "Název inventury", "Název inventury:",
             text=self.store.title() or target.stem
         )
         if not ok:
             return
+        cleaned_title = title.strip() or target.stem
+        if target == self.store.db_path.resolve():
+            self.store.set_title(cleaned_title)
+            save_recent_file(self.store.db_path)
+            self._rebuild_recent_menu()
+            self._rebuild_welcome_buttons()
+            self._update_window_title_and_status("Inventura uložena")
+            self._focus_scan_input()
+            return
         try:
-            self.store.save_as_copy(target, title=title.strip() or target.stem)
+            self.store.save_as_copy(target, title=cleaned_title)
         except Exception as exc:
             QMessageBox.critical(self, "Chyba ukládání", str(exc))
             return
         save_recent_file(self.store.db_path)
+        set_last_open_db(self.store.db_path)
         self._rebuild_recent_menu()
         self._update_window_title_and_status("Inventura uložena")
         self._focus_scan_input()
@@ -1997,15 +2148,26 @@ class MainWindow(QMainWindow):
             path += ".sqlite3"
         target = Path(path).expanduser().resolve()
 
-        self.make_backup(silent=True)
-        if target == self.store.db_path.resolve():
-            self.store.reset_inventory(delete_suppliers=False)
-            self.store.set_title(cleaned_title)
-        else:
-            if target.exists():
-                target.unlink()
-            self.store.switch_db(target, title=cleaned_title)
+        if self.store is not None:
+            self.make_backup(silent=True)
+        try:
+            if self.store is not None and target == self.store.db_path.resolve():
+                self.store.reset_inventory(delete_suppliers=False)
+                self.store.set_title(cleaned_title)
+            else:
+                if target.exists():
+                    target.unlink()
+                if self.store is None:
+                    self.store = Store(target)
+                    self.store.set_title(cleaned_title)
+                else:
+                    self.store.switch_db(target, title=cleaned_title)
+        except Exception as exc:
+            QMessageBox.critical(self, "Chyba zakládání", str(exc))
+            self._enter_empty_state("Založení inventury selhalo.")
+            return
         save_recent_file(self.store.db_path)
+        set_last_open_db(self.store.db_path)
         self.current_ean = ""
         self.last_supplier_by_ean.clear()
         self.supplier_combo.clear()
@@ -2015,10 +2177,9 @@ class MainWindow(QMainWindow):
         self.qty_spin.setValue(1)
         self._sync_add_button_text(1)
         self.changes_since_backup = 0
-        self.refresh_history()
         self._rebuild_recent_menu()
-        self._update_window_title_and_status("Nová inventura připravena")
-        self._focus_scan_input()
+        self._rebuild_welcome_buttons()
+        self._sync_db_state("Nová inventura připravena")
 
     def delete_all_inventory(self):
         answer = QMessageBox.warning(
@@ -2055,7 +2216,8 @@ class MainWindow(QMainWindow):
             "SQLite inventura (*.sqlite3 *.db);;Všechny soubory (*)")
         if not path:
             return
-        self.make_backup(silent=True)
+        if self.store is not None:
+            self.make_backup(silent=True)
         self._activate_db_path(path, "Inventura otevřena")
 
     def manage_suppliers(self):
@@ -2679,10 +2841,11 @@ class MainWindow(QMainWindow):
             ws.column_dimensions[column_cells[0].column_letter].width = width
 
     def closeEvent(self, event):
-        try:
-            self.make_backup(silent=True)
-        finally:
-            self.store.close()
+        if self.store is not None:
+            try:
+                self.make_backup(silent=True)
+            finally:
+                self.store.close()
         event.accept()
 
 
