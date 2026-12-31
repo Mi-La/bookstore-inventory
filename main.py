@@ -417,17 +417,6 @@ class Store:
     def can_redo(self) -> bool:
         return bool(self._redo_stack)
 
-    def reset_inventory(self, delete_suppliers: bool = False):
-        self._redo_stack.clear()
-        self.db.execute("DELETE FROM scans")
-        if delete_suppliers:
-            self.db.execute("DELETE FROM stock")
-            self.db.execute("DELETE FROM suppliers")
-        else:
-            self.db.execute("UPDATE stock SET counted = 0")
-            self.db.execute("DELETE FROM stock WHERE expected = 0 AND counted = 0")
-        self.db.commit()
-
     def suppliers(self):
         return self.db.execute("SELECT * FROM suppliers ORDER BY name COLLATE NOCASE").fetchall()
 
@@ -1584,8 +1573,6 @@ class MainWindow(QMainWindow):
         open_inv_action.triggered.connect(self.open_inventory)
         self.recent_menu = menu.addMenu("Recent files")
         self._rebuild_recent_menu()
-        self.delete_all_action = menu.addAction("Smazat aktuální inventuru…")
-        self.delete_all_action.triggered.connect(self.delete_all_inventory)
         menu.addSeparator()
         self.suppliers_action = menu.addAction("Dodavatelé…")
         self.suppliers_action.triggered.connect(self.manage_suppliers)
@@ -1709,7 +1696,6 @@ class MainWindow(QMainWindow):
         has_db = self.store is not None
         self.rename_inv_action.setEnabled(has_db)
         self.save_inv_action.setEnabled(has_db)
-        self.delete_all_action.setEnabled(has_db)
         self.suppliers_action.setEnabled(has_db)
         self.export_menu.setEnabled(has_db)
         self.backup_action.setEnabled(has_db)
@@ -2149,20 +2135,23 @@ class MainWindow(QMainWindow):
             path += ".sqlite3"
         target = Path(path).expanduser().resolve()
 
+        if target.exists():
+            QMessageBox.warning(
+                self,
+                "Soubor již existuje",
+                f"Soubor:\n{target}\n\njiž existuje. Přepsání existující databáze není povoleno — zvol prosím nový název souboru.",
+            )
+            self._focus_scan_input()
+            return
+
         if self.store is not None:
             self.make_backup(silent=True)
         try:
-            if self.store is not None and target == self.store.db_path.resolve():
-                self.store.reset_inventory(delete_suppliers=False)
+            if self.store is None:
+                self.store = Store(target)
                 self.store.set_title(cleaned_title)
             else:
-                if target.exists():
-                    target.unlink()
-                if self.store is None:
-                    self.store = Store(target)
-                    self.store.set_title(cleaned_title)
-                else:
-                    self.store.switch_db(target, title=cleaned_title)
+                self.store.switch_db(target, title=cleaned_title)
         except Exception as exc:
             QMessageBox.critical(self, "Chyba zakládání", str(exc))
             self._enter_empty_state("Založení inventury selhalo.")
@@ -2180,34 +2169,6 @@ class MainWindow(QMainWindow):
         self._rebuild_recent_menu()
         self._rebuild_welcome_buttons()
         self._sync_db_state("Nová inventura připravena")
-
-    def delete_all_inventory(self):
-        answer = QMessageBox.warning(
-            self, "Smazat aktuální inventuru",
-            "Opravdu smazat VŠE včetně dodavatelů, evidovaných seznamů a napočítaných kusů?\n\n"
-            "Před smazáním se automaticky vytvoří CSV záloha.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer != QMessageBox.Yes:
-            return
-        confirm = QMessageBox.question(
-            self, "Potvrzení smazání",
-            "Tato akce nevratně vyprázdní aktuální databázi inventury. Pokračovat?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if confirm != QMessageBox.Yes:
-            return
-        self.make_backup(silent=True)
-        self.store.reset_inventory(delete_suppliers=True)
-        self.current_ean = ""
-        self.last_supplier_by_ean.clear()
-        self.supplier_combo.clear()
-        self.add_button.setEnabled(False)
-        self.qty_spin.setEnabled(False)
-        self.qty_spin.setValue(1)
-        self._sync_add_button_text(1)
-        self.changes_since_backup = 0
-        self.refresh_history()
-        self._update_window_title_and_status("Aktuální inventura smazána")
-        self._focus_scan_input()
 
     def open_inventory(self):
         path, _ = QFileDialog.getOpenFileName(

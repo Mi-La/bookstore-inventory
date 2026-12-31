@@ -180,17 +180,6 @@ def test_item_metadata_can_be_updated_for_one_or_all_suppliers(store):
     assert store.stock_row(sid2, "8591234567890")["title"] == "Společný název"
 
 
-def test_reset_inventory_keeps_suppliers_and_expected_stock(store):
-    sid = add_supplier(store)
-    store.increment(sid, "8591234567890", 3)
-    store.reset_inventory()
-    row = store.stock_row(sid, "8591234567890")
-    assert row["counted"] == 0
-    assert row["expected"] == 10
-    assert store.scan_stats()[5] == 0
-    assert len(store.suppliers()) == 1
-
-
 def test_save_as_copy_preserves_inventory_and_title(store, tmp_path):
     sid = add_supplier(store)
     store.increment(sid, "8591234567890", 5)
@@ -446,7 +435,6 @@ def test_enter_empty_state_clears_last_open_db_and_disables_db_actions(qapp, iso
     for act in (
         win.rename_inv_action,
         win.save_inv_action,
-        win.delete_all_action,
         win.suppliers_action,
         win.export_menu,
         win.backup_action,
@@ -461,3 +449,7 @@ def test_switch_db_rejects_corrupt_file(store, tmp_path):
     bad.write_text("not a sqlite database", encoding="utf-8")
     with pytest.raises(main.sqlite3.DatabaseError):
         store.switch_db(bad)
+
+
+def test_mainwindow_has_no_delete_all_inventory_method():
+    assert not hasattr(main.MainWindow, "delete_all_inventory")
