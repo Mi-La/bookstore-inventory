@@ -1562,6 +1562,7 @@ class MainWindow(QMainWindow):
         content_splitter.addWidget(log_panel)
         content_splitter.setStretchFactor(0, 3)
         content_splitter.setStretchFactor(1, 1)
+        content_splitter.setSizes([820, 360])
 
         layout.addLayout(history_bar)
         layout.addWidget(content_splitter, 1)
