@@ -645,7 +645,7 @@ class Store:
 
     def recent_scans(self, limit: int = 100):
         return self.db.execute("""
-        SELECT sc.id, sc.ean, sc.delta, sc.scanned_at, s.name supplier,
+        SELECT sc.id, sc.supplier_id, sc.ean, sc.delta, sc.scanned_at, s.name supplier,
                COALESCE(st.title, '') title
         FROM scans sc
         LEFT JOIN suppliers s ON s.id = sc.supplier_id
@@ -1755,7 +1755,9 @@ class MainWindow(QMainWindow):
                 title = title[:35].rstrip() + "…"
             suffix = f" — {title}" if title else ""
             item = QListWidgetItem(f"[{time_part}] {ean} ({delta:+d} ks) — {supplier}{suffix}")
-            item.setData(Qt.ItemDataRole.UserRole, (int(row["supplier_id"]), ean))
+            sid = row["supplier_id"]
+            if sid is not None:
+                item.setData(Qt.ItemDataRole.UserRole, (int(sid), ean))
             self.log_list.addItem(item)
 
     def on_log_item_clicked(self, item):
