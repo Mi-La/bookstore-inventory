@@ -16,11 +16,19 @@ def qapp():
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
-    # Store vytváří i aplikační adresáře; v testech vše směřujeme do tmp_path.
-    monkeypatch.setattr(main, "APP_DIR", tmp_path / "app")
-    monkeypatch.setattr(main, "BACKUP_DIR", tmp_path / "app" / "backups")
-    monkeypatch.setattr(main, "DB_BACKUP_DIR", tmp_path / "app" / "backups" / "db")
+def isolated_paths(tmp_path, monkeypatch):
+    app_dir = tmp_path / "app"
+    monkeypatch.setattr(main, "APP_DIR", app_dir)
+    monkeypatch.setattr(main, "DEFAULT_DB_FILE", app_dir / "inventura.sqlite3")
+    monkeypatch.setattr(main, "BACKUP_DIR", app_dir / "backups")
+    monkeypatch.setattr(main, "DB_BACKUP_DIR", app_dir / "backups" / "db")
+    monkeypatch.setattr(main, "RECENT_FILES_FILE", app_dir / "recent_files.json")
+    monkeypatch.setattr(main, "CONFIG_FILE", app_dir / "config.json")
+    return app_dir
+
+
+@pytest.fixture
+def store(isolated_paths, tmp_path):
     s = main.Store(tmp_path / "inventory.sqlite3")
     yield s
     s.close()
@@ -355,3 +363,101 @@ def test_fast_proxy_diacritics_and_multi_token_filter(store, qapp):
     assert proxy.rowCount() == 1
     src_row = proxy.mapToSource(proxy.index(0, 0)).row()
     assert model.data(model.index(src_row, 0)) == "9788000000011"
+
+
+def _make_window(qapp, isolated_paths, monkeypatch):
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+    return main.MainWindow()
+
+
+def test_clear_recent_files_without_store_does_not_crash(qapp, isolated_paths, monkeypatch):
+    db_file = isolated_paths / "sample.sqlite3"
+    s = main.Store(db_file)
+    s.close()
+    main.save_recent_file(db_file)
+
+    win = _make_window(qapp, isolated_paths, monkeypatch)
+    assert win.store is None
+
+    win._clear_recent_files()
+    assert main.load_recent_files() == []
+    texts = [a.text() for a in win.recent_menu.actions() if a.text()]
+    assert "(Prázdné)" in texts
+    clear_action = next(a for a in win.recent_menu.actions() if a.text() == "Vymazat seznam")
+    assert not clear_action.isEnabled()
+
+
+def test_clear_recent_files_with_store_keeps_current_db(qapp, isolated_paths, monkeypatch):
+    db1 = isolated_paths / "one.sqlite3"
+    db2 = isolated_paths / "two.sqlite3"
+    for p in (db1, db2):
+        s = main.Store(p)
+        s.close()
+    main.save_recent_file(db1)
+    main.save_recent_file(db2)
+    main.set_last_open_db(db2)
+
+    win = _make_window(qapp, isolated_paths, monkeypatch)
+    assert win.store is not None
+    assert win.store.db_path.resolve() == db2.resolve()
+
+    win._clear_recent_files()
+    assert main.load_recent_files() == [str(db2.resolve())]
+    win.store.close()
+
+
+def test_startup_ignores_recent_when_last_open_db_missing(qapp, isolated_paths, monkeypatch):
+    db_file = isolated_paths / "existing.sqlite3"
+    s = main.Store(db_file)
+    s.close()
+    main.save_recent_file(db_file)
+    main.set_last_open_db(None)
+
+    win = _make_window(qapp, isolated_paths, monkeypatch)
+    assert win.store is None
+    assert win.stack.currentIndex() == 0
+
+
+def test_startup_clears_dead_last_open_db_and_enters_empty_state(qapp, isolated_paths, monkeypatch):
+    dead = isolated_paths / "missing.sqlite3"
+    main.save_recent_file(dead)
+    main.set_last_open_db(dead)
+    monkeypatch.setattr(main.QMessageBox, "warning", lambda *args, **kwargs: main.QMessageBox.Ok)
+
+    win = _make_window(qapp, isolated_paths, monkeypatch)
+    assert win.store is None
+    assert win.stack.currentIndex() == 0
+    assert main.get_last_open_db() is None
+    assert str(dead.resolve()) not in main.load_recent_files()
+
+
+def test_enter_empty_state_clears_last_open_db_and_disables_db_actions(qapp, isolated_paths, monkeypatch):
+    db_file = isolated_paths / "active.sqlite3"
+    s = main.Store(db_file)
+    s.close()
+    main.set_last_open_db(db_file)
+
+    win = _make_window(qapp, isolated_paths, monkeypatch)
+    assert win.store is not None
+
+    win._enter_empty_state("Zavřeno")
+    assert win.store is None
+    assert main.get_last_open_db() is None
+    for act in (
+        win.rename_inv_action,
+        win.save_inv_action,
+        win.delete_all_action,
+        win.suppliers_action,
+        win.export_menu,
+        win.backup_action,
+        win.undo_action,
+        win.redo_action,
+    ):
+        assert not act.isEnabled()
+
+
+def test_switch_db_rejects_corrupt_file(store, tmp_path):
+    bad = tmp_path / "corrupt.sqlite3"
+    bad.write_text("not a sqlite database", encoding="utf-8")
+    with pytest.raises(main.sqlite3.DatabaseError):
+        store.switch_db(bad)
